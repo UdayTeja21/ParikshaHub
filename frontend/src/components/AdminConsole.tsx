@@ -1,0 +1,806 @@
+import React, { useState } from 'react';
+import { apiFetch, StatusBadge, type AuthState, type QuestionKeyDraft } from '../types';
+
+interface AdminConsoleProps {
+  auth: AuthState | null;
+  centres: Array<Record<string, any>>;
+  allocations: Array<Record<string, any>>;
+  publishedKeys: Array<Record<string, any>>;
+  notifStats: Record<string, any> | null;
+  scoringStatus: Record<string, any> | null;
+  meritEntries: Array<Record<string, any>>;
+  deptDeliveries: Array<Record<string, any>>;
+  onSwitchToAdmin: () => Promise<void>;
+  onRefresh: () => Promise<void>;
+  onClockRefresh: () => Promise<void>;
+  showSuccess: (title: string, msg: string, detail?: string) => void;
+  showError: (title: string, err: unknown) => void;
+}
+
+const DEFAULT_OMR: Record<string, string> = {
+  '1': 'A',
+  '2': 'A',
+  '3': 'A',
+  '4': 'A',
+  '5': 'A',
+  '6': 'B',
+  '7': 'C',
+  '8': 'D',
+  '9': 'A',
+  '10': 'B',
+};
+
+export function AdminConsole({
+  auth,
+  centres,
+  allocations,
+  publishedKeys,
+  notifStats,
+  scoringStatus,
+  meritEntries,
+  deptDeliveries,
+  onSwitchToAdmin,
+  onRefresh,
+  onClockRefresh,
+  showSuccess,
+  showError,
+}: AdminConsoleProps) {
+  const [districtFilter, setDistrictFilter] = useState('ALL');
+  const [clockInput, setClockInput] = useState('');
+  const [allocRunInfo, setAllocRunInfo] = useState<Record<string, any> | null>(null);
+
+  // Dynamic Answer Key Builder state
+  const [keyShift, setKeyShift] = useState('SHIFT-1');
+  const [keyVer, setKeyVer] = useState(1);
+  const [keyStatus, setKeyStatus] = useState<'PROVISIONAL' | 'FINAL'>('FINAL');
+  const [keyReason, setKeyReason] = useState('Initial Official Key');
+  const [draftKey, setDraftKey] = useState<QuestionKeyDraft[]>(() =>
+    Array.from({ length: 10 }, (_, i) => ({
+      questionNumber: i + 1,
+      correctOptions: ['A'],
+      dropped: false,
+    })),
+  );
+
+  // Dynamic Publication state
+  const [pubRev, setPubRev] = useState(1);
+  const [pubReason, setPubReason] = useState('Final Result Publication');
+  const [pubAt, setPubAt] = useState('');
+
+  // Dynamic OMR Hub & Offline Attendance state
+  const [scanCandId, setScanCandId] = useState('');
+  const [scanShiftId, setScanShiftId] = useState('SHIFT-1');
+  const [scanCentreId, setScanCentreId] = useState('CTR-001');
+  const [omrBubbles, setOmrBubbles] = useState<Record<string, string>>(DEFAULT_OMR);
+  const [scanUnreadable, setScanUnreadable] = useState(false);
+  const [scanCorrupt, setScanCorrupt] = useState(false);
+  const [attStatus, setAttStatus] = useState<'PRESENT' | 'ABSENT'>('PRESENT');
+
+  const isAdmin = auth?.role === 'admin';
+  const filteredCentres =
+    districtFilter === 'ALL' ? centres : centres.filter((c) => c.district_id === districtFilter);
+
+  const sheetCounts: Array<{ status: string; count: number }> = scoringStatus?.sheetCounts ?? [];
+
+  function handleSelectCandidateForScan(candId: string) {
+    setScanCandId(candId);
+    const alloc = allocations.find((a) => a.candidate_id === candId);
+    if (alloc) {
+      setScanShiftId(alloc.shift_id);
+      setScanCentreId(alloc.centre_id);
+    }
+  }
+
+  function toggleKeyOption(qNum: number, opt: string) {
+    setDraftKey((prev) =>
+      prev.map((q) => {
+        if (q.questionNumber !== qNum) return q;
+        const exists = q.correctOptions.includes(opt);
+        const next = exists ? q.correctOptions.filter((o) => o !== opt) : [...q.correctOptions, opt];
+        return { ...q, correctOptions: next.length > 0 ? next : [opt] };
+      }),
+    );
+  }
+
+  function toggleKeyDropped(qNum: number) {
+    setDraftKey((prev) =>
+      prev.map((q) => (q.questionNumber === qNum ? { ...q, dropped: !q.dropped } : q)),
+    );
+  }
+
+  async function pollAllocationRun(runId: string) {
+    for (let i = 0; i < 15; i++) {
+      const r = await apiFetch<Record<string, any>>(`/api/allocations/runs/${runId}`, {}, auth?.token);
+      setAllocRunInfo(r);
+      if (r.status === 'COMPLETED' || r.status === 'FAILED') {
+        await onRefresh();
+        return;
+      }
+      await new Promise((res) => setTimeout(res, 400));
+    }
+  }
+
+  return (
+    <section className="stack">
+      {/* Live KPIs */}
+      <div className="grid-4">
+        <div className="kpi-card">
+          <div className="kpi-label">Active Centres (×3 Shifts)</div>
+          <div className="kpi-value">{centres.filter((c) => !c.is_cancelled).length} / {centres.length}</div>
+          <div style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>Allocated seats: {allocations.length}</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-label">OMR Sheet Pipeline</div>
+          <div className="kpi-value">
+            {sheetCounts.reduce((acc, s) => acc + Number(s.count), 0)} Sheets
+          </div>
+          <div style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>
+            {sheetCounts.map((s) => `${s.status}: ${s.count}`).join(' · ') || 'No sheets ingested yet'}
+          </div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-label">Merit & Notifications</div>
+          <div className="kpi-value">{meritEntries.length} Ranked</div>
+          <div style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>
+            Reached: {notifStats?.summary?.reached_at_least_once ?? 0} / {notifStats?.summary?.total_jobs ?? 0}
+          </div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-label">Dept Webhooks</div>
+          <div className="kpi-value">
+            {deptDeliveries.filter((d) => d.status === 'DELIVERED').length} / {deptDeliveries.length}
+          </div>
+          <div style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>HMAC-SHA256 Signed</div>
+        </div>
+      </div>
+
+      {/* Controller Operations */}
+      <div className="card">
+        <div className="card-title">
+          <span>Controller of Examinations — Operations & System Clock</span>
+          {!isAdmin && (
+            <button className="btn btn-primary" onClick={() => void onSwitchToAdmin()}>
+              Switch to Admin Role to Execute Actions
+            </button>
+          )}
+        </div>
+
+        {isAdmin ? (
+          <>
+            <div className="btn-row" style={{ marginBottom: 14 }}>
+              <button
+                className="btn btn-primary"
+                onClick={async () => {
+                  try {
+                    const res = await apiFetch<{ allocationRunId: string; totalCandidates: number }>(
+                      '/api/allocations/run',
+                      { method: 'POST' },
+                      auth?.token,
+                    );
+                    void pollAllocationRun(res.allocationRunId);
+                    showSuccess('Seat Allocation Started', `Run ${res.allocationRunId} processing ${res.totalCandidates} eligible candidates.`);
+                  } catch (e) {
+                    showError('Allocation Failed', e);
+                  }
+                }}
+              >
+                Run Deterministic Allocation
+              </button>
+              <button
+                className="btn"
+                onClick={async () => {
+                  try {
+                    const res = await apiFetch<{ queued: number }>('/api/admit-cards/generate-bulk', { method: 'POST' }, auth?.token);
+                    await onRefresh();
+                    showSuccess('Admit Card Generation Queued', `Queued ${res.queued} admit card PDF jobs to S3 workers.`);
+                  } catch (e) {
+                    showError('Admit Card Generation Failed', e);
+                  }
+                }}
+              >
+                Generate Bulk Admit Cards
+              </button>
+              <button
+                className="btn"
+                onClick={async () => {
+                  try {
+                    const res = await apiFetch<{ rebuiltRows: number; exactMatch: boolean }>(
+                      '/api/merit/rebuild',
+                      { method: 'POST' },
+                      auth?.token,
+                    );
+                    await onRefresh();
+                    showSuccess('Merit List Rebuilt from History', `Rebuilt ${res.rebuiltRows} rows. Exact match: ${res.exactMatch ? 'YES' : 'NO'}.`);
+                  } catch (e) {
+                    showError('Merit Rebuild Failed', e);
+                  }
+                }}
+              >
+                Delete & Rebuild Merit List
+              </button>
+              <button className="btn" onClick={() => void onRefresh()}>
+                Refresh Dashboard
+              </button>
+            </div>
+
+            {allocRunInfo && (
+              <div style={{ marginBottom: 14, padding: '8px 12px', borderRadius: 8, background: 'var(--surface-alt)', border: '1px solid var(--border)', fontSize: '0.84rem' }}>
+                Latest Allocation Run: <strong>{allocRunInfo.id}</strong> · <StatusBadge value={allocRunInfo.status} /> · Processed {allocRunInfo.processed_candidates}/{allocRunInfo.total_candidates}
+              </div>
+            )}
+
+            <div className="form-grid">
+              <div className="field">
+                <label>System Clock Override (ISO or blank to reset)</label>
+                <input value={clockInput} onChange={(e) => setClockInput(e.target.value)} placeholder="2026-12-06T10:00:00Z" />
+              </div>
+              <button
+                className="btn"
+                onClick={async () => {
+                  try {
+                    const res = await apiFetch<{ now: string; overridden: boolean }>(
+                      '/api/system/clock',
+                      { method: 'POST', body: JSON.stringify({ iso: clockInput || null }) },
+                      auth?.token,
+                    );
+                    await onClockRefresh();
+                    showSuccess('System Clock Updated', `Effective time: ${res.now} (${res.overridden ? 'Simulated' : 'Live'}).`);
+                  } catch (e) {
+                    showError('Clock Update Failed', e);
+                  }
+                }}
+              >
+                Apply System Clock
+              </button>
+              <button
+                className="btn"
+                onClick={async () => {
+                  try {
+                    const res = await apiFetch<{ now: string }>(
+                      '/api/system/clock',
+                      { method: 'POST', body: JSON.stringify({ advanceSeconds: 3600 }) },
+                      auth?.token,
+                    );
+                    await onClockRefresh();
+                    showSuccess('Clock Advanced +1 Hour', `Effective time is now ${res.now}.`);
+                  } catch (e) {
+                    showError('Clock Advance Failed', e);
+                  }
+                }}
+              >
+                Advance Clock +1 Hour
+              </button>
+            </div>
+          </>
+        ) : (
+          <p className="card-subtitle" style={{ marginBottom: 0 }}>
+            Signed in as <strong>{auth?.userId} ({auth?.role})</strong> — read-only Merit List & Centres view.
+          </p>
+        )}
+      </div>
+
+      {/* Dynamic OMR Scanning Hub & Offline Attendance */}
+      {isAdmin && (
+        <div className="card">
+          <h3 className="card-title">OMR Scanning Hub & Offline Centre Attendance</h3>
+          <p className="card-subtitle">
+            Pick any allocated candidate (auto-populates centre & shift), mark OMR bubbles dynamically, and ingest via resumable chunks.
+          </p>
+          <div className="form-grid" style={{ marginBottom: 12 }}>
+            <div className="field">
+              <label>Allocated Candidate</label>
+              <select value={scanCandId} onChange={(e) => handleSelectCandidateForScan(e.target.value)}>
+                <option value="">-- Select or type below --</option>
+                {allocations.map((a) => (
+                  <option key={a.candidate_id} value={a.candidate_id}>
+                    {a.candidate_id} ({a.name ?? a.roll_number}) · {a.centre_id} · {a.shift_id}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>Candidate ID</label>
+              <input value={scanCandId} onChange={(e) => setScanCandId(e.target.value)} placeholder="CAND-001" />
+            </div>
+            <div className="field">
+              <label>Shift ID</label>
+              <select value={scanShiftId} onChange={(e) => setScanShiftId(e.target.value)}>
+                <option value="SHIFT-1">SHIFT-1</option>
+                <option value="SHIFT-2">SHIFT-2</option>
+                <option value="SHIFT-3">SHIFT-3</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>Centre ID</label>
+              <input value={scanCentreId} onChange={(e) => setScanCentreId(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>Offline Attendance</label>
+              <select value={attStatus} onChange={(e) => setAttStatus(e.target.value as 'PRESENT' | 'ABSENT')}>
+                <option value="PRESENT">PRESENT</option>
+                <option value="ABSENT">ABSENT</option>
+              </select>
+            </div>
+          </div>
+
+          <div style={{ marginBottom: 12 }}>
+            <div style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--muted)', marginBottom: 6 }}>
+              Interactive OMR Sheet Bubbles (Q1–Q10):
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    {Array.from({ length: 10 }, (_, i) => (
+                      <th key={i + 1}>Q{i + 1}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    {Array.from({ length: 10 }, (_, i) => {
+                      const q = String(i + 1);
+                      return (
+                        <td key={q}>
+                          <select
+                            value={omrBubbles[q] ?? ''}
+                            onChange={(e) => setOmrBubbles((prev) => ({ ...prev, [q]: e.target.value }))}
+                            style={{ minHeight: 32, padding: '2px 6px', minWidth: 58 }}
+                          >
+                            <option value="">Blank</option>
+                            <option value="A">A</option>
+                            <option value="B">B</option>
+                            <option value="C">C</option>
+                            <option value="D">D</option>
+                          </select>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="checkbox-row" style={{ marginBottom: 12 }}>
+            <label>
+              <input type="checkbox" checked={scanUnreadable} onChange={(e) => setScanUnreadable(e.target.checked)} />
+              Simulate Unreadable OMR (Route to Human Review Queue)
+            </label>
+            <label>
+              <input type="checkbox" checked={scanCorrupt} onChange={(e) => setScanCorrupt(e.target.checked)} />
+              Simulate Corrupt Image (Quarantine & Alert)
+            </label>
+          </div>
+
+          <div className="btn-row">
+            <button
+              className="btn btn-primary"
+              onClick={async () => {
+                try {
+                  if (!scanCandId.trim()) {
+                    showError('Missing Candidate ID', 'Select or enter a Candidate ID before uploading an OMR sheet.');
+                    return;
+                  }
+                  const batchId = `UIBATCH-${Date.now()}`;
+                  await apiFetch('/api/scans/batches/init', {
+                    method: 'POST',
+                    body: JSON.stringify({ batchId, hubId: 'UI-HUB-01', shiftId: scanShiftId, totalChunks: 1 }),
+                  }, auth?.token);
+                  await apiFetch(`/api/scans/batches/${batchId}/chunks/0`, {
+                    method: 'PUT',
+                    body: JSON.stringify({
+                      sheets: [
+                        {
+                          sheetId: `SH-${scanCandId}-${Date.now().toString(36).slice(-4)}`,
+                          candidateId: scanCandId.trim(),
+                          shiftId: scanShiftId,
+                          centreId: scanCentreId,
+                          responses: omrBubbles,
+                          unreadable: scanUnreadable,
+                          corrupt: scanCorrupt,
+                        },
+                      ],
+                    }),
+                  }, auth?.token);
+                  const res = await apiFetch<{ enqueued: number }>(
+                    `/api/scans/batches/${batchId}/complete`,
+                    { method: 'POST' },
+                    auth?.token,
+                  );
+                  await onRefresh();
+                  showSuccess(
+                    'OMR Sheet Ingested',
+                    `Batch ${batchId} completed (${res.enqueued} sheet enqueued for ${scanCandId}).`,
+                  );
+                } catch (e) {
+                  showError('OMR Scan Upload Failed', e);
+                }
+              }}
+            >
+              Upload OMR Sheet Batch
+            </button>
+            <button
+              className="btn"
+              onClick={async () => {
+                try {
+                  if (!scanCandId.trim()) {
+                    showError('Missing Candidate ID', 'Select or enter a Candidate ID.');
+                    return;
+                  }
+                  const res = await apiFetch<{ flaggedAbsentCount: number }>(
+                    '/api/attendance',
+                    {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        centreId: scanCentreId,
+                        shiftId: scanShiftId,
+                        records: [{ candidateId: scanCandId.trim(), status: attStatus }],
+                      }),
+                    },
+                    auth?.token,
+                  );
+                  await onRefresh();
+                  showSuccess(
+                    'Offline Attendance Recorded',
+                    `Marked ${scanCandId} as ${attStatus} at ${scanCentreId}.`,
+                    res.flaggedAbsentCount > 0 ? `Retroactively flagged ${res.flaggedAbsentCount} sheet as FLAGGED_ABSENT.` : undefined,
+                  );
+                } catch (e) {
+                  showError('Attendance Failed', e);
+                }
+              }}
+            >
+              Submit Centre Attendance
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Dynamic Answer Key Builder + Scoring & Publication */}
+      {isAdmin && (
+        <div className="card">
+          <h3 className="card-title">Dynamic Answer Key Builder, Scoring & Publication</h3>
+          <p className="card-subtitle">
+            Configure per-shift answer keys (supporting multiple valid answers and dropped +1 questions), run scoring, and publish revisions.
+          </p>
+          <div className="form-grid" style={{ marginBottom: 12 }}>
+            <div className="field">
+              <label>Target Shift</label>
+              <select value={keyShift} onChange={(e) => setKeyShift(e.target.value)}>
+                <option value="SHIFT-1">SHIFT-1</option>
+                <option value="SHIFT-2">SHIFT-2</option>
+                <option value="SHIFT-3">SHIFT-3</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>Key Version</label>
+              <input type="number" min={1} value={keyVer} onChange={(e) => setKeyVer(Number(e.target.value))} />
+            </div>
+            <div className="field">
+              <label>Key Status</label>
+              <select value={keyStatus} onChange={(e) => setKeyStatus(e.target.value as 'PROVISIONAL' | 'FINAL')}>
+                <option value="PROVISIONAL">PROVISIONAL</option>
+                <option value="FINAL">FINAL</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>Key Revision Reason</label>
+              <input value={keyReason} onChange={(e) => setKeyReason(e.target.value)} />
+            </div>
+          </div>
+
+          <div className="table-wrap" style={{ marginBottom: 12 }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Question</th>
+                  <th>Correct Option(s) (Multi-Correct Supported)</th>
+                  <th>Dropped (+1 to All)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {draftKey.map((q) => (
+                  <tr key={q.questionNumber}>
+                    <td><strong>Q{q.questionNumber}</strong></td>
+                    <td>
+                      <div className="checkbox-row" style={{ padding: 0 }}>
+                        {['A', 'B', 'C', 'D'].map((opt) => (
+                          <label key={opt}>
+                            <input
+                              type="checkbox"
+                              checked={q.correctOptions.includes(opt)}
+                              disabled={q.dropped}
+                              onChange={() => toggleKeyOption(q.questionNumber, opt)}
+                            />
+                            {opt}
+                          </label>
+                        ))}
+                      </div>
+                    </td>
+                    <td>
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                        <input type="checkbox" checked={q.dropped} onChange={() => toggleKeyDropped(q.questionNumber)} />
+                        {q.dropped ? <StatusBadge value="DROPPED (+1)" /> : 'Active'}
+                      </label>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="form-grid" style={{ marginBottom: 12 }}>
+            <div className="field">
+              <label>Result Revision #</label>
+              <input type="number" min={1} value={pubRev} onChange={(e) => setPubRev(Number(e.target.value))} />
+            </div>
+            <div className="field">
+              <label>Publication Reason</label>
+              <input value={pubReason} onChange={(e) => setPubReason(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>Schedule Publish At (ISO optional)</label>
+              <input value={pubAt} onChange={(e) => setPubAt(e.target.value)} placeholder="Immediate if blank" />
+            </div>
+          </div>
+
+          <div className="btn-row">
+            <button
+              className="btn"
+              onClick={async () => {
+                try {
+                  await apiFetch('/api/keys', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                      shiftId: keyShift,
+                      keyVersion: keyVer,
+                      status: keyStatus,
+                      reason: keyReason,
+                      questions: draftKey,
+                    }),
+                  }, auth?.token);
+                  await onRefresh();
+                  showSuccess('Answer Key Published', `Published ${keyStatus} v${keyVer} for ${keyShift}.`);
+                } catch (e) {
+                  showError('Publish Key Failed', e);
+                }
+              }}
+            >
+              Publish Key for {keyShift}
+            </button>
+            <button
+              className="btn"
+              onClick={async () => {
+                try {
+                  for (const s of ['SHIFT-1', 'SHIFT-2', 'SHIFT-3']) {
+                    await apiFetch('/api/keys', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        shiftId: s,
+                        keyVersion: keyVer,
+                        status: keyStatus,
+                        reason: keyReason,
+                        questions: draftKey,
+                      }),
+                    }, auth?.token);
+                  }
+                  await onRefresh();
+                  showSuccess('All 3 Shift Keys Published', `Published ${keyStatus} v${keyVer} for SHIFT-1, SHIFT-2, and SHIFT-3.`);
+                } catch (e) {
+                  showError('Publish All Keys Failed', e);
+                }
+              }}
+            >
+              Apply Key to All 3 Shifts
+            </button>
+            <button
+              className="btn"
+              onClick={async () => {
+                try {
+                  const res = await apiFetch<{ scoringRunId: string; totalSheets: number }>(
+                    '/api/scoring/run',
+                    { method: 'POST', body: JSON.stringify({ keyVersion: keyVer }) },
+                    auth?.token,
+                  );
+                  await onRefresh();
+                  showSuccess('Scoring Run Queued', `Run ${res.scoringRunId} queued ${res.totalSheets} sheets against key v${keyVer}.`);
+                } catch (e) {
+                  showError('Scoring Trigger Failed', e);
+                }
+              }}
+            >
+              Run Scoring (Key v{keyVer})
+            </button>
+            <button
+              className="btn btn-primary"
+              onClick={async () => {
+                try {
+                  const res = await apiFetch<{ publicationId: string; scoredCount: number }>(
+                    '/api/results/publish',
+                    {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        keyVersion: keyVer,
+                        normalisationVersion: pubRev,
+                        revisionNumber: pubRev,
+                        reason: pubReason,
+                        publishedAt: pubAt || undefined,
+                      }),
+                    },
+                    auth?.token,
+                  );
+                  await onRefresh();
+                  showSuccess('Results Published', `Publication ${res.publicationId} live for ${res.scoredCount} candidates (Rev ${pubRev}).`);
+                } catch (e) {
+                  showError('Publication Blocked / Failed', e);
+                }
+              }}
+            >
+              Normalise & Publish Results
+            </button>
+          </div>
+
+          {publishedKeys.length > 0 && (
+            <div style={{ marginTop: 14 }}>
+              <strong style={{ fontSize: '0.84rem' }}>Saved Answer Key Versions ({publishedKeys.length}):</strong>
+              <div className="table-wrap" style={{ marginTop: 6 }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Shift</th>
+                      <th>Version</th>
+                      <th>Status</th>
+                      <th>Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {publishedKeys.map((k, idx) => (
+                      <tr key={idx}>
+                        <td>{k.shift_id}</td>
+                        <td>v{k.key_version}</td>
+                        <td><StatusBadge value={k.status} /></td>
+                        <td>{k.reason}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Centres & Merit Tables */}
+      <div className="grid-2">
+        <div className="card">
+          <div className="card-title">
+            <span>Exam Centres ({filteredCentres.length})</span>
+            <select
+              value={districtFilter}
+              onChange={(e) => setDistrictFilter(e.target.value)}
+              style={{ width: 'auto', minWidth: 130 }}
+            >
+              <option value="ALL">All Districts</option>
+              {Array.from({ length: 30 }, (_, i) => `DIST-${String(i + 1).padStart(2, '0')}`).map((d) => (
+                <option key={d} value={d}>{d}</option>
+              ))}
+            </select>
+          </div>
+          <div className="table-wrap" style={{ maxHeight: 340, overflowY: 'auto' }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Centre</th>
+                  <th>Shift</th>
+                  <th>Occupied</th>
+                  <th>Status</th>
+                  {isAdmin && <th>Action</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {filteredCentres.slice(0, 30).map((c) => (
+                  <tr key={`${c.centre_id}-${c.shift_id}`}>
+                    <td>{c.centre_id} ({c.district_id})</td>
+                    <td>{c.shift_id}</td>
+                    <td>{c.occupied}/{c.total_capacity} (GF {c.ground_floor_occupied}/{c.ground_floor_capacity})</td>
+                    <td><StatusBadge value={c.is_cancelled ? 'CANCELLED' : 'ACTIVE'} /></td>
+                    {isAdmin && (
+                      <td>
+                        {!c.is_cancelled && (
+                          <button
+                            className="btn btn-danger"
+                            style={{ minHeight: 28, padding: '2px 8px', fontSize: '0.75rem' }}
+                            onClick={async () => {
+                              try {
+                                const res = await apiFetch<{ affectedCandidates: number }>(
+                                  `/api/centres/${c.centre_id}/cancel`,
+                                  { method: 'POST', body: JSON.stringify({ reason: 'Admin console cancellation' }) },
+                                  auth?.token,
+                                );
+                                await onRefresh();
+                                showSuccess('Centre Cancelled', `${c.centre_id} cancelled; ${res.affectedCandidates} candidates queued for priority reallocation.`);
+                              } catch (e) {
+                                showError('Cancel Failed', e);
+                              }
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="card">
+          <h3 className="card-title">Merit List ({meritEntries.length})</h3>
+          <div className="table-wrap" style={{ maxHeight: 340, overflowY: 'auto' }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Rank</th>
+                  <th>Candidate</th>
+                  <th>Score</th>
+                  <th>Dept / Post</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {meritEntries.slice(0, 30).map((m) => (
+                  <tr key={`${m.revision_number}-${m.candidate_id}`}>
+                    <td>#{m.rank}</td>
+                    <td>{m.candidate_id}</td>
+                    <td>{m.normalised_score}</td>
+                    <td>{m.post_code ?? '-'}</td>
+                    <td><StatusBadge value={m.selection_status} /></td>
+                  </tr>
+                ))}
+                {meritEntries.length === 0 && (
+                  <tr><td colSpan={5} style={{ color: 'var(--muted)' }}>No merit entries published yet.</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Department Webhook Deliveries */}
+      {deptDeliveries.length > 0 && (
+        <div className="card">
+          <h3 className="card-title">Department Signed Webhook Deliveries ({deptDeliveries.length})</h3>
+          <div className="table-wrap" style={{ maxHeight: 260, overflowY: 'auto' }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Delivery ID</th>
+                  <th>Department</th>
+                  <th>Rev</th>
+                  <th>Status</th>
+                  <th>Attempts</th>
+                  <th>Last Error</th>
+                </tr>
+              </thead>
+              <tbody>
+                {deptDeliveries.slice(0, 30).map((d) => (
+                  <tr key={d.id}>
+                    <td><code>{d.id}</code></td>
+                    <td>{d.department_id}</td>
+                    <td>v{d.revision_number}</td>
+                    <td><StatusBadge value={d.status} /></td>
+                    <td>{d.attempts}</td>
+                    <td style={{ color: 'var(--danger)' }}>{d.last_error ?? '-'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
