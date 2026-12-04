@@ -1,0 +1,20 @@
+{
+  "name": "@parikshahub/tests",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "test:unit": "vitest run unit/",
+    "test": "vitest run",
+    "scenario": "tsx scenarios/runner.ts",
+    "loadtest": "tsx load/result-lookups.ts"
+  },
+  "dependencies": {
+    "@parikshahub/shared": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
