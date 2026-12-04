@@ -1,6 +1,23 @@
+# Dependencies & Build Outputs
 node_modules/
 dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# Environment & Secrets (keep .env.example)
 .env
+.env.*
+!.env.example
+
+# Logs, Coverage & Test Artifacts
 *.log
-.DS_Store
+npm-debug.log*
 coverage/
+*.pdf
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
