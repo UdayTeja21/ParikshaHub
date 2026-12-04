@@ -1,0 +1,43 @@
+FROM node:22-alpine AS builder
+WORKDIR /app
+
+COPY package.json tsconfig.base.json ./
+COPY packages/shared/package.json packages/shared/
+COPY services/application-service/package.json services/application-service/
+COPY services/allocation-service/package.json services/allocation-service/
+COPY services/scoring-service/package.json services/scoring-service/
+COPY services/results-service/package.json services/results-service/
+COPY services/notification-service/package.json services/notification-service/
+COPY workers/allocation-worker/package.json workers/allocation-worker/
+COPY workers/admit-card-worker/package.json workers/admit-card-worker/
+COPY workers/scan-ingestion-worker/package.json workers/scan-ingestion-worker/
+COPY workers/scoring-worker/package.json workers/scoring-worker/
+COPY workers/notification-worker/package.json workers/notification-worker/
+COPY simulators/package.json simulators/
+COPY tests/package.json tests/
+
+RUN npm install --ignore-scripts
+
+COPY packages/shared packages/shared
+COPY services services
+COPY workers workers
+COPY simulators simulators
+COPY tests tests
+COPY scripts scripts
+
+RUN npm run build --workspace=@parikshahub/shared \
+ && npm run build --workspace=@parikshahub/application-service \
+ && npm run build --workspace=@parikshahub/allocation-service \
+ && npm run build --workspace=@parikshahub/scoring-service \
+ && npm run build --workspace=@parikshahub/results-service \
+ && npm run build --workspace=@parikshahub/notification-service \
+ && npm run build --workspace=@parikshahub/allocation-worker \
+ && npm run build --workspace=@parikshahub/admit-card-worker \
+ && npm run build --workspace=@parikshahub/scan-ingestion-worker \
+ && npm run build --workspace=@parikshahub/scoring-worker \
+ && npm run build --workspace=@parikshahub/notification-worker \
+ && npm run build --workspace=@parikshahub/simulators
+
+ARG WORKSPACE_CMD="node services/application-service/dist/index.js"
+ENV WORKSPACE_CMD=${WORKSPACE_CMD}
+CMD ["sh", "-c", "exec $WORKSPACE_CMD"]

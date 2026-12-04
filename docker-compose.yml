@@ -1,0 +1,261 @@
+x-node-env: &node-env
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: 5432
+  POSTGRES_USER: ${POSTGRES_USER:-pariksha}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pariksha_secret}
+  REDIS_URL: redis://redis:6379
+  RABBITMQ_URL: amqp://${POSTGRES_USER:-pariksha}:${POSTGRES_PASSWORD:-pariksha_secret}@rabbitmq:5672
+  S3_ENDPOINT: http://minio:9000
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+  S3_BUCKET: ${S3_BUCKET:-pariksha-assets}
+  SIMULATOR_URL: http://simulators:3010
+  JWT_SECRET: ${JWT_SECRET:-pariksha-dev-jwt-secret-change-in-prod}
+  QR_HMAC_SECRET: ${QR_HMAC_SECRET:-pariksha-qr-hmac-secret-change-in-prod}
+  DEPT_WEBHOOK_SECRET: ${DEPT_WEBHOOK_SECRET:-pariksha-dept-hmac-secret-change-in-prod}
+  GATEWAY_WEBHOOK_SECRET: ${GATEWAY_WEBHOOK_SECRET:-pariksha-gw-hmac-secret-change-in-prod}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pariksha}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pariksha_secret}
+      POSTGRES_DB: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./infra/postgres/init-dbs.sql:/docker-entrypoint-initdb.d/init-dbs.sql:ro
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pariksha}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${POSTGRES_USER:-pariksha}
+      RABBITMQ_DEFAULT_PASS: ${POSTGRES_PASSWORD:-pariksha_secret}
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    user: "0:0"
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+
+  simulators:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    command: ["node", "simulators/dist/index.js"]
+    environment:
+      <<: *node-env
+      PORT: 3010
+    ports:
+      - "3010:3010"
+
+  application-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    command: ["node", "services/application-service/dist/index.js"]
+    environment:
+      <<: *node-env
+      PORT: 3001
+      POSTGRES_DB: pariksha_applications
+    ports:
+      - "3001:3001"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+  allocation-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    command: ["node", "services/allocation-service/dist/index.js"]
+    environment:
+      <<: *node-env
+      PORT: 3002
+      POSTGRES_DB: pariksha_allocation
+    ports:
+      - "3002:3002"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+  scoring-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    command: ["node", "services/scoring-service/dist/index.js"]
+    environment:
+      <<: *node-env
+      PORT: 3003
+      POSTGRES_DB: pariksha_scoring
+    ports:
+      - "3003:3003"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+  results-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    command: ["node", "services/results-service/dist/index.js"]
+    environment:
+      <<: *node-env
+      PORT: 3004
+      POSTGRES_DB: pariksha_results
+    ports:
+      - "3004:3004"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    command: ["node", "services/notification-service/dist/index.js"]
+    environment:
+      <<: *node-env
+      PORT: 3005
+      POSTGRES_DB: pariksha_notifications
+    ports:
+      - "3005:3005"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  allocation-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    command: ["node", "workers/allocation-worker/dist/index.js"]
+    environment:
+      <<: *node-env
+      POSTGRES_DB: pariksha_allocation
+    depends_on:
+      allocation-service: { condition: service_started }
+      rabbitmq: { condition: service_healthy }
+
+  admit-card-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    command: ["node", "workers/admit-card-worker/dist/index.js"]
+    environment:
+      <<: *node-env
+      POSTGRES_DB: pariksha_allocation
+      WORKER_PREFETCH: 5
+    depends_on:
+      allocation-service: { condition: service_started }
+      rabbitmq: { condition: service_healthy }
+
+  scan-ingestion-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    command: ["node", "workers/scan-ingestion-worker/dist/index.js"]
+    environment:
+      <<: *node-env
+      POSTGRES_DB: pariksha_scoring
+    depends_on:
+      scoring-service: { condition: service_started }
+      rabbitmq: { condition: service_healthy }
+
+  scoring-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    command: ["node", "workers/scoring-worker/dist/index.js"]
+    environment:
+      <<: *node-env
+      POSTGRES_DB: pariksha_scoring
+      EMIT_SCORING_EVENT_VERSION: 2
+      WORKER_PREFETCH: 20
+    depends_on:
+      scoring-service: { condition: service_started }
+      rabbitmq: { condition: service_healthy }
+
+  notification-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    command: ["node", "workers/notification-worker/dist/index.js"]
+    environment:
+      <<: *node-env
+      POSTGRES_DB: pariksha_notifications
+      SMS_RATE_LIMIT_PER_SEC: 100
+      WA_RECEIPT_URL: http://notification-service:3005/api/notifications/whatsapp-receipt
+    depends_on:
+      notification-service: { condition: service_started }
+      rabbitmq: { condition: service_healthy }
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "8080:80"
+    depends_on:
+      - application-service
+      - allocation-service
+      - scoring-service
+      - results-service
+      - notification-service
+      - simulators
+      - frontend
+
+  seed:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    command: ["node", "scripts/seed.mjs"]
+    environment:
+      GATEWAY_URL: http://gateway:80
+    depends_on:
+      - gateway
+    restart: "no"
+
+volumes:
+  pg_data:
+  minio_data:
