@@ -1,0 +1,377 @@
+openapi: 3.0.3
+info:
+  title: ParikshaHub API
+  version: 1.0.0
+  description: >
+    Public, candidate, controller/admin, reviewer, and department APIs for the
+    Saptagiri State Recruitment Board platform.
+servers:
+  - url: http://localhost:8080
+    description: Local Docker Nginx Gateway
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+paths:
+  /api/auth/login:
+    post:
+      summary: Issue demo JWT for a role
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId, role]
+              properties:
+                userId: { type: string }
+                role: { type: string, enum: [candidate, admin, reviewer, department, service] }
+      responses:
+        "200": { description: JWT token issued }
+
+  /api/applications:
+    post:
+      summary: Submit an exam application
+      security: [{ BearerAuth: [] }]
+      responses:
+        "201": { description: Application created }
+        "409": { description: Duplicate application }
+    get:
+      summary: List applications (admin/reviewer/service)
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: List of applications }
+
+  /api/applications/{candidateId}:
+    get:
+      summary: Get candidate application (owner or admin/reviewer only)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: candidateId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Candidate application }
+        "403": { description: Forbidden cross-candidate access }
+
+  /api/applications/{candidateId}/photo:
+    get:
+      summary: Fetch candidate photo from object storage
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: candidateId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Photo binary }
+    patch:
+      summary: Update candidate photo & trigger urgent priority-10 admit card reissue
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: candidateId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Photo updated and urgent reissue queued }
+
+  /api/payments/fee/initiate:
+    post:
+      summary: Idempotently initiate ₹500 exam fee payment
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          schema: { type: string }
+      responses:
+        "201": { description: Payment order initiated }
+
+  /api/payments/gateway/callback:
+    post:
+      summary: Payment gateway callback webhook (idempotent)
+      responses:
+        "200": { description: Payment settled or duplicate ignored }
+
+  /api/payments/{paymentId}/reconcile:
+    post:
+      summary: Query gateway status and reconcile payment order
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: paymentId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Reconciled status }
+
+  /api/objections:
+    post:
+      summary: File answer key objection and pay ₹100 fee
+      security: [{ BearerAuth: [] }]
+      responses:
+        "201": { description: Objection filed }
+    get:
+      summary: List objections (own for candidate, all for admin/reviewer)
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Objections list }
+
+  /api/objections/{objectionId}/resolve:
+    post:
+      summary: Uphold or reject objection (upheld triggers single ₹100 refund)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: objectionId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Objection resolution emitted }
+
+  /api/centres/seed:
+    post:
+      summary: Seed centres and shift capacities
+      security: [{ BearerAuth: [] }]
+      responses:
+        "201": { description: Centres seeded }
+
+  /api/centres:
+    get:
+      summary: List centres and live seat occupancy
+      responses:
+        "200": { description: Centres list }
+
+  /api/centres/{centreId}/cancel:
+    post:
+      summary: Cancel a centre and trigger minimal-disruption reallocation
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: centreId
+          required: true
+          schema: { type: string }
+      responses:
+        "202": { description: Reallocation queued }
+
+  /api/allocations/run:
+    post:
+      summary: Trigger deterministic seat allocation run
+      security: [{ BearerAuth: [] }]
+      responses:
+        "202": { description: Allocation queued }
+
+  /api/allocations/{candidateId}:
+    get:
+      summary: Get candidate seat allocation
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: candidateId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Allocation details }
+
+  /api/admit-cards/generate-bulk:
+    post:
+      summary: Enqueue bulk admit card PDF generation
+      security: [{ BearerAuth: [] }]
+      responses:
+        "202": { description: Bulk generation queued }
+
+  /api/admit-cards/{candidateId}/status:
+    get:
+      summary: Get admit card status and bulk progress
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: candidateId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Admit card status }
+
+  /api/admit-cards/{candidateId}/download:
+    get:
+      summary: Download active VALID admit card PDF from MinIO
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: candidateId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: PDF binary }
+
+  /api/qr/verify:
+    get:
+      summary: Publicly verify an admit card QR token
+      parameters:
+        - in: query
+          name: token
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: VALID or INVALID verification result }
+
+  /api/selections/verify/{candidateId}:
+    get:
+      summary: Publicly verify candidate selection status (VALID or INVALID if withdrawn)
+      parameters:
+        - in: path
+          name: candidateId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Selection validity }
+
+  /api/scans/batches/init:
+    post:
+      summary: Initialize a resumable hub scan upload batch
+      security: [{ BearerAuth: [] }]
+      responses:
+        "201": { description: Batch created }
+
+  /api/scans/batches/{batchId}/chunks/{chunkIndex}:
+    put:
+      summary: Upload a chunk of sheets idempotently
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: batchId
+          required: true
+          schema: { type: string }
+        - in: path
+          name: chunkIndex
+          required: true
+          schema: { type: integer }
+      responses:
+        "200": { description: Chunk recorded }
+
+  /api/scans/batches/{batchId}/complete:
+    post:
+      summary: Complete batch and enqueue ingestion jobs
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: batchId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Batch completed }
+
+  /api/attendance:
+    post:
+      summary: Submit offline centre attendance (handles late/out-of-order absent flags)
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Attendance recorded }
+
+  /api/reviews/queue:
+    get:
+      summary: View NEEDS_REVIEW / CORRUPT sheets and operator alerts
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Review queue }
+
+  /api/reviews/{sheetId}/resolve:
+    post:
+      summary: Resolve unreadable sheet with human-verified OMR responses
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: sheetId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Sheet ready for scoring }
+
+  /api/keys:
+    post:
+      summary: Publish provisional or final answer key version
+      security: [{ BearerAuth: [] }]
+      responses:
+        "201": { description: Key published }
+    get:
+      summary: List answer keys
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Keys list }
+
+  /api/scoring/run:
+    post:
+      summary: Enqueue scoring/re-scoring jobs for target keyVersion
+      security: [{ BearerAuth: [] }]
+      responses:
+        "202": { description: Scoring run queued }
+
+  /api/results/publish:
+    post:
+      summary: Compute normalisation and publish result revision
+      security: [{ BearerAuth: [] }]
+      responses:
+        "202": { description: Revision queued for publication }
+        "409": { description: Blocked by unresolved NEEDS_REVIEW sheets or unscored sheets }
+
+  /api/results/{candidateId}:
+    get:
+      summary: Look up published result & revision history (clock-gated)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: candidateId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Published result with revision diff }
+        "403": { description: Not yet published or unauthorized cross-candidate access }
+
+  /api/merit:
+    get:
+      summary: View merit list for latest published revision
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Merit list }
+
+  /api/merit/rebuild:
+    post:
+      summary: Delete merit list and deterministically rebuild from event history
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Rebuild verification result }
+
+  /api/departments:
+    get:
+      summary: List recruiting departments and webhook delivery statuses
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Departments and webhook deliveries }
+
+  /api/notifications/{candidateId}:
+    get:
+      summary: View candidate notification delivery ledger
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: candidateId
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Notifications }
+
+  /api/system/clock:
+    get:
+      summary: Get current effective system clock
+      responses:
+        "200": { description: Current clock ISO }
+    post:
+      summary: Set or reset injectable system clock
+      security: [{ BearerAuth: [] }]
+      responses:
+        "200": { description: Clock updated }
