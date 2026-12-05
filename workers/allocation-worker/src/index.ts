@@ -1,30 +1,29 @@
-import { Pool } from 'pg';
 import { Redis } from 'ioredis';
 import {
+  assertProductionConfig,
+  createDbPool,
   Logger,
   SystemClock,
   connectBroker,
   consumeQueue,
   startOutboxRelay,
   insertOutboxEvent,
+  insertOutboxEventsBatch,
   claimEventIdempotent,
   allocateSeats,
   reallocateCancelledCentre,
+  registerGracefulShutdown,
   QUEUES,
   type ApplicantForAllocation,
   type CentreShiftSlot,
   type SeatAssignment,
 } from '@parikshahub/shared';
 
+assertProductionConfig();
+
 const logger = new Logger('allocation-worker');
 
-const pool = new Pool({
-  host: process.env.POSTGRES_HOST ?? 'localhost',
-  port: Number(process.env.POSTGRES_PORT ?? 5432),
-  user: process.env.POSTGRES_USER ?? 'pariksha',
-  password: process.env.POSTGRES_PASSWORD ?? 'pariksha_secret',
-  database: process.env.POSTGRES_DB ?? 'pariksha_allocation',
-});
+const pool = createDbPool('pariksha_allocation');
 
 const redis = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379');
 const clock = new SystemClock(redis);
@@ -78,51 +77,61 @@ async function processJob(payload: AllocationJobPayload, eventId: string): Promi
       const result = allocateSeats(applicants, slots);
       await client.query('DELETE FROM allocations');
 
-      let idx = 1;
-      for (const a of result.assignments) {
-        const rollNumber = `SRB26-${String(idx).padStart(6, '0')}`;
-        idx += 1;
+      const CHUNK = 1000;
+      for (let offset = 0; offset < result.assignments.length; offset += CHUNK) {
+        const slice = result.assignments.slice(offset, offset + CHUNK);
+        const rolls = slice.map((_, idx) => `SRB26-${String(offset + idx + 1).padStart(6, '0')}`);
+
         await client.query(
           `INSERT INTO allocations
             (candidate_id, application_id, roll_number, centre_id, centre_name, district_id, shift_id, ground_floor, scribe_assigned, seat_number, allocation_version, allocated_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11::timestamptz)`,
+           SELECT
+             u.candidate_id, u.application_id, u.roll_number, u.centre_id, u.centre_name, u.district_id,
+             u.shift_id, u.ground_floor, u.scribe_assigned, u.seat_number, 1, $1::timestamptz
+           FROM UNNEST(
+             $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
+             $8::text[], $9::boolean[], $10::boolean[], $11::int[]
+           ) AS u(candidate_id, application_id, roll_number, centre_id, centre_name, district_id, shift_id, ground_floor, scribe_assigned, seat_number)`,
           [
-            a.candidateId,
-            a.applicationId,
-            rollNumber,
-            a.centreId,
-            a.centreName,
-            a.districtId,
-            a.shiftId,
-            a.groundFloor,
-            a.scribeAssigned,
-            a.seatNumber,
             nowIso,
+            slice.map((a) => a.candidateId),
+            slice.map((a) => a.applicationId),
+            rolls,
+            slice.map((a) => a.centreId),
+            slice.map((a) => a.centreName),
+            slice.map((a) => a.districtId),
+            slice.map((a) => a.shiftId),
+            slice.map((a) => a.groundFloor),
+            slice.map((a) => a.scribeAssigned),
+            slice.map((a) => a.seatNumber),
           ],
         );
 
-        await insertOutboxEvent(client, {
-          routingKey: 'allocation.seat_assigned.v1',
-          eventType: 'allocation.seat_assigned',
-          version: 1,
-          producer: 'allocation-worker',
-          occurredAt: nowIso,
-          payload: {
-            allocationRunId: payload.allocationRunId,
-            candidateId: a.candidateId,
-            applicationId: a.applicationId,
-            rollNumber,
-            centreId: a.centreId,
-            centreName: a.centreName,
-            districtId: a.districtId,
-            shiftId: a.shiftId,
-            groundFloor: a.groundFloor,
-            scribeAssigned: a.scribeAssigned,
-            seatNumber: a.seatNumber,
-            allocationVersion: 1,
-            isReallocation: false,
-          },
-        });
+        await insertOutboxEventsBatch(
+          client,
+          slice.map((a, idx) => ({
+            routingKey: 'allocation.seat_assigned.v1',
+            eventType: 'allocation.seat_assigned',
+            version: 1,
+            producer: 'allocation-worker',
+            occurredAt: nowIso,
+            payload: {
+              allocationRunId: payload.allocationRunId,
+              candidateId: a.candidateId,
+              applicationId: a.applicationId,
+              rollNumber: rolls[idx],
+              centreId: a.centreId,
+              centreName: a.centreName,
+              districtId: a.districtId,
+              shiftId: a.shiftId,
+              groundFloor: a.groundFloor,
+              scribeAssigned: a.scribeAssigned,
+              seatNumber: a.seatNumber,
+              allocationVersion: 1,
+              isReallocation: false,
+            },
+          })),
+        );
       }
 
       await client.query(
@@ -270,7 +279,7 @@ async function processJob(payload: AllocationJobPayload, eventId: string): Promi
 
 async function main(): Promise<void> {
   const broker = await connectBroker();
-  startOutboxRelay(pool, broker.channel);
+  const relay = startOutboxRelay(pool, broker.channel);
   await consumeQueue<AllocationJobPayload>(
     broker.channel,
     QUEUES.ALLOCATION_JOBS,
@@ -280,6 +289,13 @@ async function main(): Promise<void> {
     { prefetch: 1 },
   );
   logger.info('allocation-worker started');
+
+  registerGracefulShutdown(logger, async () => {
+    relay.stop();
+    await broker.connection.close().catch(() => {});
+    await pool.end();
+    redis.disconnect();
+  });
 }
 
 main().catch((err) => {

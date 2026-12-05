@@ -1,6 +1,7 @@
-import { Pool } from 'pg';
 import { Redis } from 'ioredis';
 import {
+  assertProductionConfig,
+  createDbPool,
   Logger,
   SystemClock,
   connectBroker,
@@ -8,21 +9,17 @@ import {
   startOutboxRelay,
   insertOutboxEvent,
   claimEventIdempotent,
+  registerGracefulShutdown,
   scoreSheet,
   sha256Hex,
   QUEUES,
   type QuestionKey,
 } from '@parikshahub/shared';
 
-const logger = new Logger('scoring-worker');
+assertProductionConfig();
 
-const pool = new Pool({
-  host: process.env.POSTGRES_HOST ?? 'localhost',
-  port: Number(process.env.POSTGRES_PORT ?? 5432),
-  user: process.env.POSTGRES_USER ?? 'pariksha',
-  password: process.env.POSTGRES_PASSWORD ?? 'pariksha_secret',
-  database: process.env.POSTGRES_DB ?? 'pariksha_scoring',
-});
+const logger = new Logger('scoring-worker');
+const pool = createDbPool('pariksha_scoring');
 
 const redis = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379');
 const clock = new SystemClock(redis);
@@ -143,7 +140,7 @@ async function processScoringJob(payload: ScoringJobPayload, eventId: string): P
 
 async function main(): Promise<void> {
   const broker = await connectBroker();
-  startOutboxRelay(pool, broker.channel);
+  const relay = startOutboxRelay(pool, broker.channel);
   const prefetch = Number(process.env.WORKER_PREFETCH ?? 20);
   await consumeQueue<ScoringJobPayload>(
     broker.channel,
@@ -154,6 +151,13 @@ async function main(): Promise<void> {
     { prefetch },
   );
   logger.info(`scoring-worker started (prefetch=${prefetch})`);
+
+  registerGracefulShutdown(logger, async () => {
+    relay.stop();
+    await broker.connection.close().catch(() => {});
+    await pool.end();
+    redis.disconnect();
+  });
 }
 
 main().catch((err) => {

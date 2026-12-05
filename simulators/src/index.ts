@@ -3,18 +3,23 @@ import cors from 'cors';
 import { randomUUID } from 'node:crypto';
 import {
   correlationMiddleware,
+  getCorsOptions,
   Logger,
   hmacSign,
+  registerGracefulShutdown,
+  requireSecret,
+  securityHeadersMiddleware,
   verifyDepartmentWebhook,
 } from '@parikshahub/shared';
 
 const logger = new Logger('simulators');
 const PORT = Number(process.env.PORT ?? 3010);
-const GW_SECRET = process.env.GATEWAY_WEBHOOK_SECRET ?? 'pariksha-gw-hmac-secret-change-in-prod';
-const DEPT_SECRET = process.env.DEPT_WEBHOOK_SECRET ?? 'pariksha-dept-hmac-secret-change-in-prod';
+const GW_SECRET = requireSecret('GATEWAY_WEBHOOK_SECRET', 'pariksha-gw-hmac-secret-change-in-prod');
+const DEPT_SECRET = requireSecret('DEPT_WEBHOOK_SECRET', 'pariksha-dept-hmac-secret-change-in-prod');
 
 const app = express();
-app.use(cors());
+app.use(securityHeadersMiddleware);
+app.use(cors(getCorsOptions()));
 app.use(express.json({ limit: '10mb' }));
 app.use(correlationMiddleware);
 
@@ -71,12 +76,18 @@ interface SimOrder {
 const orders = new Map<string, SimOrder>();
 const refunds = new Map<string, { gatewayRefundId: string; amountInr: number; count: number }>();
 
-const smsMessages = new Map<string, { candidateId: string; message: string; status: 'DELIVERED' | 'DROPPED'; sentAt: number }>();
+const smsMessages = new Map<
+  string,
+  { vendorMsgId: string; candidateId: string; phone?: string; message: string; status: 'DELIVERED' | 'DROPPED'; sentAt: number }
+>();
 let smsSeq = 0;
 let smsWindowSec = Math.floor(Date.now() / 1000);
 let smsWindowCount = 0;
 
-const waMessages = new Map<string, { candidateId: string; message: string; status: 'SENT' | 'DELIVERED'; sentAt: number }>();
+const waMessages = new Map<
+  string,
+  { vendorMsgId: string; candidateId: string; phone?: string; message: string; status: 'SENT' | 'DELIVERED'; sentAt: number }
+>();
 const deptWebhooks = new Map<string, Array<{ deliveryId: string; verified: boolean; payload: unknown; receivedAt: string }>>();
 
 app.get('/health', (_req, res) => {
@@ -213,9 +224,10 @@ app.post('/sim/sms/send', (req, res) => {
     return;
   }
 
-  const { vendorMsgId, candidateId, message } = req.body as {
+  const { vendorMsgId, candidateId, phone, message } = req.body as {
     vendorMsgId: string;
     candidateId: string;
+    phone?: string;
     message: string;
   };
   smsSeq += 1;
@@ -226,7 +238,9 @@ app.post('/sim/sms/send', (req, res) => {
 
   // Returns 202 Accepted even when silently dropped (matches brief!)
   smsMessages.set(vendorMsgId, {
+    vendorMsgId,
     candidateId,
+    phone,
     message,
     status: shouldDrop ? 'DROPPED' : 'DELIVERED',
     sentAt: Date.now(),
@@ -249,18 +263,20 @@ app.get('/sim/sms/stats', (_req, res) => {
     totalAccepted: all.length,
     delivered: all.filter((m) => m.status === 'DELIVERED').length,
     silentlyDropped: all.filter((m) => m.status === 'DROPPED').length,
+    messages: all.slice(-50).reverse(),
   });
 });
 
 // --- 3. WhatsApp Vendor Simulator ---
 app.post('/sim/whatsapp/send', (req, res) => {
-  const { vendorMsgId, candidateId, message, receiptCallbackUrl } = req.body as {
+  const { vendorMsgId, candidateId, phone, message, receiptCallbackUrl } = req.body as {
     vendorMsgId: string;
     candidateId: string;
+    phone?: string;
     message: string;
     receiptCallbackUrl?: string;
   };
-  waMessages.set(vendorMsgId, { candidateId, message, status: 'SENT', sentAt: Date.now() });
+  waMessages.set(vendorMsgId, { vendorMsgId, candidateId, phone, message, status: 'SENT', sentAt: Date.now() });
 
   if (receiptCallbackUrl) {
     setTimeout(() => {
@@ -315,6 +331,10 @@ app.get('/sim/departments/:deptId/received', (req, res) => {
   });
 });
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   logger.info(`simulators listening on port ${PORT}`);
+});
+
+registerGracefulShutdown(logger, async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
 });

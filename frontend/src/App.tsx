@@ -1,5 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { apiFetch, parseErrorMessage, type AuthState, type PopupState, type Role } from './types';
+import {
+  apiFetch,
+  DEMO_PASSWORDS,
+  parseErrorMessage,
+  type AuthState,
+  type PopupState,
+  type Role,
+  type SystemTelemetry,
+} from './types';
 import { CandidatePortal } from './components/CandidatePortal';
 import { AdminConsole } from './components/AdminConsole';
 import { ReviewerPanel } from './components/ReviewerPanel';
@@ -9,8 +17,8 @@ import { SimulatorLab } from './components/SimulatorLab';
 const DEMO_USERS: Array<{ label: string; userId: string; role: Role }> = [
   { label: 'Candidate CAND-001 (Aarav Sharma)', userId: 'CAND-001', role: 'candidate' },
   { label: 'Candidate CAND-002 (Diya Nair · PwD)', userId: 'CAND-002', role: 'candidate' },
-  { label: 'Controller of Examinations (Admin)', userId: 'admin-1', role: 'admin' },
-  { label: 'Subject Expert / OMR Reviewer', userId: 'reviewer-1', role: 'reviewer' },
+  { label: 'Controller of Examinations (admin-1)', userId: 'admin-1', role: 'admin' },
+  { label: 'Subject Expert / OMR Reviewer (reviewer-1)', userId: 'reviewer-1', role: 'reviewer' },
   { label: 'Recruiting Department (DEPT-01)', userId: 'DEPT-01', role: 'department' },
 ];
 
@@ -20,6 +28,11 @@ export function App() {
   const [clockInfo, setClockInfo] = useState<{ now: string; overridden: boolean } | null>(null);
   const [banner, setBanner] = useState<{ tone: 'info' | 'success' | 'error'; text: string } | null>(null);
   const [popup, setPopup] = useState<PopupState | null>(null);
+
+  // Credential Sign-In Modal state
+  const [loginModalOpen, setLoginModalOpen] = useState(false);
+  const [loginUserId, setLoginUserId] = useState('CAND-001');
+  const [loginPassword, setLoginPassword] = useState('Cand@2026');
 
   // Candidate state
   const [candId, setCandId] = useState('CAND-001');
@@ -38,6 +51,8 @@ export function App() {
   const [scoringStatus, setScoringStatus] = useState<Record<string, any> | null>(null);
   const [meritEntries, setMeritEntries] = useState<Array<Record<string, any>>>([]);
   const [deptDeliveries, setDeptDeliveries] = useState<Array<Record<string, any>>>([]);
+  const [telemetry, setTelemetry] = useState<SystemTelemetry | null>(null);
+  const [smsLogs, setSmsLogs] = useState<Record<string, any> | null>(null);
 
   // Reviewer state
   const [reviewQueue, setReviewQueue] = useState<Array<Record<string, any>>>([]);
@@ -63,11 +78,15 @@ export function App() {
   }
 
   async function refreshClock() {
-    const res = (await fetch('/api/system/clock').then((r) => r.json())) as {
-      now: string;
-      overridden: boolean;
-    };
-    setClockInfo(res);
+    try {
+      const res = (await fetch('/api/system/clock').then((r) => r.json())) as {
+        now: string;
+        overridden: boolean;
+      };
+      setClockInfo(res);
+    } catch {
+      // ignore transient startup poll
+    }
   }
 
   async function loadCandidateView(targetCandId = candId, overrideToken?: string) {
@@ -123,7 +142,7 @@ export function App() {
     const tok = overrideToken ?? auth?.token;
     const isAdmin = overrideRole === 'admin';
     try {
-      const [c, al, ks, ns, ss, m, d] = await Promise.all([
+      const [c, al, ks, ns, ss, m, d, tel, sl] = await Promise.all([
         apiFetch('/api/centres', {}, tok),
         isAdmin ? apiFetch('/api/allocations', {}, tok).catch(() => ({ allocations: [] })) : Promise.resolve({ allocations: [] }),
         isAdmin ? apiFetch('/api/keys', {}, tok).catch(() => ({ keys: [] })) : Promise.resolve({ keys: [] }),
@@ -131,6 +150,8 @@ export function App() {
         isAdmin ? apiFetch('/api/scoring/status', {}, tok).catch(() => null) : Promise.resolve(null),
         apiFetch('/api/merit', {}, tok).catch(() => ({ entries: [] })),
         apiFetch('/api/departments', {}, tok).catch(() => ({ deliveries: [] })),
+        isAdmin ? apiFetch<SystemTelemetry>('/api/system/telemetry', {}, tok).catch(() => null) : Promise.resolve(null),
+        isAdmin ? apiFetch<Record<string, any>>('/api/notifications/logs/recent', {}, tok).catch(() => null) : Promise.resolve(null),
       ]);
       setCentres((c as { centres: Array<Record<string, any>> }).centres ?? []);
       setAllocations((al as { allocations: Array<Record<string, any>> }).allocations ?? []);
@@ -139,6 +160,8 @@ export function App() {
       setScoringStatus(ss as Record<string, any> | null);
       setMeritEntries((m as { entries: Array<Record<string, any>> }).entries ?? []);
       setDeptDeliveries((d as { deliveries: Array<Record<string, any>> }).deliveries ?? []);
+      setTelemetry(tel);
+      setSmsLogs(sl);
       await refreshClock();
     } catch (err) {
       showError('Admin Refresh Failed', err);
@@ -161,43 +184,108 @@ export function App() {
   }
 
   async function loadFaults() {
-    const [f, payS, smsS, waS, deptS] = await Promise.all([
-      fetch('/sim/faults').then((r) => r.json()),
-      fetch('/sim/payment/stats').then((r) => r.json()),
-      fetch('/sim/sms/stats').then((r) => r.json()),
-      fetch('/sim/whatsapp/stats').then((r) => r.json()),
-      fetch('/sim/departments/DEPT-01/received').then((r) => r.json()),
-    ]);
-    setFaults(f as Record<string, any>);
-    setSimStats({ payment: payS, sms: smsS, whatsapp: waS, dept01: deptS });
+    try {
+      const [f, payS, smsS, waS, deptS] = await Promise.all([
+        fetch('/sim/faults').then((r) => r.json()),
+        fetch('/sim/payment/stats').then((r) => r.json()),
+        fetch('/sim/sms/stats').then((r) => r.json()),
+        fetch('/sim/whatsapp/stats').then((r) => r.json()),
+        fetch('/sim/departments/DEPT-01/received').then((r) => r.json()),
+      ]);
+      setFaults(f as Record<string, any>);
+      setSimStats({ payment: payS, sms: smsS, whatsapp: waS, dept01: deptS });
+    } catch (err) {
+      showError('Simulator Unavailable', err);
+    }
   }
 
-  async function loginAs(userId: string, role: Role, autoLoad = true) {
-    const res = (await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ userId, role }),
-    }).then((r) => r.json())) as { token: string };
-    setAuth({ token: res.token, userId, role });
-    if (role === 'candidate') {
-      setCandId(userId);
-      setTab('candidate');
-      if (autoLoad) await loadCandidateView(userId, res.token);
-    } else if (role === 'admin') {
-      setTab('admin');
-      if (autoLoad) await loadAdminView(res.token, 'admin');
-    } else if (role === 'department') {
-      setTab('admin');
-      if (autoLoad) await loadAdminView(res.token, 'department');
-    } else if (role === 'reviewer') {
-      setTab('reviewer');
-      if (autoLoad) await loadReviewerView(res.token);
+  async function loginWithCredentials(
+    userId: string,
+    password: string,
+    expectedRole?: Role,
+    autoLoad = true,
+  ): Promise<boolean> {
+    try {
+      const data = await apiFetch<{
+        token: string;
+        user: { sub: string; role: Role; name?: string };
+      }>('/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ userId, password, role: expectedRole }),
+      });
+
+      const nextAuth: AuthState = {
+        token: data.token,
+        userId: data.user.sub,
+        role: data.user.role,
+        name: data.user.name,
+      };
+      setAuth(nextAuth);
+      sessionStorage.setItem('pariksha_auth', JSON.stringify(nextAuth));
+
+      if (nextAuth.role === 'candidate') {
+        setCandId(nextAuth.userId);
+        setTab('candidate');
+        if (autoLoad) await loadCandidateView(nextAuth.userId, nextAuth.token);
+      } else if (nextAuth.role === 'admin') {
+        setTab('admin');
+        if (autoLoad) await loadAdminView(nextAuth.token, 'admin');
+      } else if (nextAuth.role === 'department') {
+        setTab('admin');
+        if (autoLoad) await loadAdminView(nextAuth.token, 'department');
+      } else if (nextAuth.role === 'reviewer') {
+        setTab('reviewer');
+        if (autoLoad) await loadReviewerView(nextAuth.token);
+      }
+      setBanner({ tone: 'info', text: `Authenticated as ${nextAuth.userId} (${nextAuth.role})` });
+      return true;
+    } catch (err) {
+      showError('Authentication Failed', err);
+      return false;
     }
-    setBanner({ tone: 'info', text: `Signed in as ${userId} (${role})` });
+  }
+
+  async function quickSwitchDemo(userId: string, role: Role, autoLoad = true) {
+    return loginWithCredentials(userId, DEMO_PASSWORDS[role], role, autoLoad);
+  }
+
+  function signOut() {
+    setAuth(null);
+    sessionStorage.removeItem('pariksha_auth');
+    setCandApp(null);
+    setPaymentsData(null);
+    setAdmitStatus(null);
+    setResultData(null);
+    setNotifs([]);
+    setPhotoPreviewUrl(null);
+    setBanner({ tone: 'info', text: 'Signed out. Sign in with your credentials or pick a demo account.' });
   }
 
   useEffect(() => {
-    void loginAs('CAND-001', 'candidate', true);
+    const saved = sessionStorage.getItem('pariksha_auth');
+    if (saved) {
+      try {
+        const parsed = JSON.parse(saved) as AuthState;
+        if (parsed?.token && parsed?.userId && parsed?.role) {
+          setAuth(parsed);
+          if (parsed.role === 'candidate') {
+            setCandId(parsed.userId);
+            void loadCandidateView(parsed.userId, parsed.token);
+          } else if (parsed.role === 'admin' || parsed.role === 'department') {
+            setTab('admin');
+            void loadAdminView(parsed.token, parsed.role);
+          } else if (parsed.role === 'reviewer') {
+            setTab('reviewer');
+            void loadReviewerView(parsed.token);
+          }
+          void refreshClock();
+          return;
+        }
+      } catch {
+        sessionStorage.removeItem('pariksha_auth');
+      }
+    }
+    void quickSwitchDemo('CAND-001', 'candidate', true);
     void refreshClock();
   }, []);
 
@@ -225,7 +313,7 @@ export function App() {
             <div>
               <h1 className="brand-title">
                 ParikshaHub
-                <span className="badge badge-info">2026 Cycle</span>
+                <span className="badge badge-info">Production Core</span>
               </h1>
               <div className="brand-sub">
                 End-to-End Examination, Allocation, OMR Scoring & Result Publication Portal
@@ -233,19 +321,21 @@ export function App() {
             </div>
           </div>
 
-          <div className="role-switcher">
-            <label htmlFor="demo-login" style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--muted)' }}>
-              Active Account:
+          <div className="role-switcher" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <label htmlFor="demo-login" style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--muted)' }}>
+              Quick Switch:
             </label>
             <select
               id="demo-login"
               value={auth ? `${auth.userId}:${auth.role}` : ''}
               onChange={(e) => {
+                if (!e.target.value) return;
                 const [uid, r] = e.target.value.split(':') as [string, Role];
-                void loginAs(uid, r);
+                void quickSwitchDemo(uid, r);
               }}
-              style={{ width: 'auto', minWidth: 230 }}
+              style={{ width: 'auto', minWidth: 220 }}
             >
+              {!auth && <option value="">-- Signed Out --</option>}
               {!DEMO_USERS.some((u) => auth && u.userId === auth.userId && u.role === auth.role) && auth && (
                 <option value={`${auth.userId}:${auth.role}`}>
                   {auth.userId} ({auth.role})
@@ -257,17 +347,32 @@ export function App() {
                 </option>
               ))}
             </select>
+            <button
+              className="btn"
+              onClick={() => {
+                setLoginUserId(auth?.userId ?? 'CAND-001');
+                setLoginPassword('');
+                setLoginModalOpen(true);
+              }}
+            >
+              Sign In
+            </button>
+            {auth && (
+              <button className="btn" onClick={signOut} title="Clear active JWT session">
+                Sign Out
+              </button>
+            )}
           </div>
         </header>
 
         <nav className="tabs" aria-label="Portal Sections">
           {(
             [
-              ['candidate', 'Candidate Portal'],
-              ['admin', 'Controller / Admin'],
-              ['reviewer', 'OMR & Objection Review'],
-              ['qr', 'Public QR & Selection Verify'],
-              ['sim', 'Simulators & Fault Lab'],
+              ['candidate', '1. Candidate Portal'],
+              ['admin', '2. Controller / Admin'],
+              ['reviewer', '3. OMR & Objection Review'],
+              ['qr', '4. Public QR & Selection Verify'],
+              ['sim', '5. Fault & Chaos Lab'],
             ] as const
           ).map(([k, label]) => (
             <button
@@ -276,21 +381,21 @@ export function App() {
               onClick={() => {
                 if (k === 'candidate') {
                   if (auth?.role !== 'candidate') {
-                    void loginAs(candId || 'CAND-001', 'candidate', true);
+                    void quickSwitchDemo(candId || 'CAND-001', 'candidate', true);
                   } else {
                     setTab('candidate');
                     void loadCandidateView();
                   }
                 } else if (k === 'admin') {
-                  if (auth?.role !== 'admin') {
-                    void loginAs('admin-1', 'admin', true);
+                  if (auth?.role !== 'admin' && auth?.role !== 'department') {
+                    void quickSwitchDemo('admin-1', 'admin', true);
                   } else {
                     setTab('admin');
                     void loadAdminView();
                   }
                 } else if (k === 'reviewer') {
                   if (auth?.role !== 'reviewer' && auth?.role !== 'admin') {
-                    void loginAs('reviewer-1', 'reviewer', true);
+                    void quickSwitchDemo('reviewer-1', 'reviewer', true);
                   } else {
                     setTab('reviewer');
                     void loadReviewerView();
@@ -327,11 +432,13 @@ export function App() {
             notifs={notifs}
             photoPreviewUrl={photoPreviewUrl}
             onSwitchCandidate={async (id) => {
-              await loginAs(id, 'candidate', true);
+              await quickSwitchDemo(id, 'candidate', true);
             }}
             onRefresh={loadCandidateView}
             onRegistered={async (id, tok) => {
-              setAuth({ token: tok, userId: id, role: 'candidate' });
+              const nextAuth: AuthState = { token: tok, userId: id, role: 'candidate' };
+              setAuth(nextAuth);
+              sessionStorage.setItem('pariksha_auth', JSON.stringify(nextAuth));
               await loadCandidateView(id, tok);
             }}
             onVerifyQrJump={(tok) => {
@@ -353,7 +460,11 @@ export function App() {
             scoringStatus={scoringStatus}
             meritEntries={meritEntries}
             deptDeliveries={deptDeliveries}
-            onSwitchToAdmin={() => loginAs('admin-1', 'admin', true)}
+            telemetry={telemetry}
+            smsLogs={smsLogs}
+            onSwitchToAdmin={async () => {
+              await quickSwitchDemo('admin-1', 'admin', true);
+            }}
             onRefresh={() => loadAdminView()}
             onClockRefresh={refreshClock}
             showSuccess={showSuccess}
@@ -385,6 +496,51 @@ export function App() {
           />
         )}
       </div>
+
+      {/* Credentialed Sign-In Modal */}
+      {loginModalOpen && (
+        <div className="modal-backdrop" onClick={() => setLoginModalOpen(false)} role="dialog" aria-modal="true">
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3 className="modal-title">Sign In to ParikshaHub</h3>
+            <p className="modal-msg" style={{ marginBottom: 10 }}>
+              Authenticate using your real account password (scrypt-verified).
+            </p>
+            <div style={{ fontSize: '0.78rem', background: 'var(--surface-alt)', padding: '8px 10px', borderRadius: 8, marginBottom: 12 }}>
+              <strong>Demo Credentials:</strong> <code>CAND-001</code> / <code>Cand@2026</code> ·{' '}
+              <code>admin-1</code> / <code>Admin@2026</code> · <code>reviewer-1</code> / <code>Review@2026</code>
+            </div>
+            <div className="stack" style={{ gap: 10 }}>
+              <div className="field">
+                <label>User ID / Candidate ID</label>
+                <input value={loginUserId} onChange={(e) => setLoginUserId(e.target.value)} placeholder="CAND-001 or admin-1" />
+              </div>
+              <div className="field">
+                <label>Password</label>
+                <input
+                  type="password"
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder="Enter password"
+                />
+              </div>
+            </div>
+            <div className="btn-row" style={{ marginTop: 16, justifyContent: 'flex-end' }}>
+              <button className="btn" onClick={() => setLoginModalOpen(false)}>
+                Cancel
+              </button>
+              <button
+                className="btn btn-primary"
+                onClick={async () => {
+                  const ok = await loginWithCredentials(loginUserId.trim(), loginPassword);
+                  if (ok) setLoginModalOpen(false);
+                }}
+              >
+                Authenticate
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {popup?.open && (
         <div className="modal-backdrop" onClick={() => setPopup(null)} role="dialog" aria-modal="true">

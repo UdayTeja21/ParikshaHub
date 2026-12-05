@@ -38,8 +38,14 @@ CREATE TABLE IF NOT EXISTS result_revisions (
   normalisation_version INT NOT NULL,
   published_at TIMESTAMPTZ,
   notifications_enqueued BOOLEAN NOT NULL DEFAULT FALSE,
+  notifications_cursor TEXT NOT NULL DEFAULT '',
+  received_batches INT NOT NULL DEFAULT 0,
+  total_batches INT NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE result_revisions ADD COLUMN IF NOT EXISTS notifications_cursor TEXT NOT NULL DEFAULT '';
+ALTER TABLE result_revisions ADD COLUMN IF NOT EXISTS received_batches INT NOT NULL DEFAULT 0;
+ALTER TABLE result_revisions ADD COLUMN IF NOT EXISTS total_batches INT NOT NULL DEFAULT 1;
 
 CREATE TABLE IF NOT EXISTS candidate_result_revisions (
   candidate_id TEXT NOT NULL,

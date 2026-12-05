@@ -1,8 +1,10 @@
 x-node-env: &node-env
+  NODE_ENV: ${NODE_ENV:-development}
   POSTGRES_HOST: postgres
   POSTGRES_PORT: 5432
   POSTGRES_USER: ${POSTGRES_USER:-pariksha}
   POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pariksha_secret}
+  PG_POOL_MAX: ${PG_POOL_MAX:-20}
   REDIS_URL: redis://redis:6379
   RABBITMQ_URL: amqp://${POSTGRES_USER:-pariksha}:${POSTGRES_PASSWORD:-pariksha_secret}@rabbitmq:5672
   S3_ENDPOINT: http://minio:9000
@@ -10,6 +12,10 @@ x-node-env: &node-env
   S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
   S3_BUCKET: ${S3_BUCKET:-pariksha-assets}
   SIMULATOR_URL: http://simulators:3010
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173}
+  ALLOW_INTERNAL_WEBHOOKS: ${ALLOW_INTERNAL_WEBHOOKS:-true}
+  ENABLE_CLOCK_OVERRIDE: ${ENABLE_CLOCK_OVERRIDE:-true}
+  SEED_DEMO_USERS: ${SEED_DEMO_USERS:-true}
   JWT_SECRET: ${JWT_SECRET:-pariksha-dev-jwt-secret-change-in-prod}
   QR_HMAC_SECRET: ${QR_HMAC_SECRET:-pariksha-qr-hmac-secret-change-in-prod}
   DEPT_WEBHOOK_SECRET: ${DEPT_WEBHOOK_SECRET:-pariksha-dept-hmac-secret-change-in-prod}
@@ -154,11 +160,14 @@ services:
       <<: *node-env
       PORT: 3005
       POSTGRES_DB: pariksha_notifications
+      SMS_PROVIDER_MODE: ${SMS_PROVIDER_MODE:-simulator}
+      SMS_RATE_LIMIT_PER_SEC: ${SMS_RATE_LIMIT_PER_SEC:-100}
     ports:
       - "3005:3005"
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
 
   allocation-worker:
     build:
@@ -219,7 +228,8 @@ services:
     environment:
       <<: *node-env
       POSTGRES_DB: pariksha_notifications
-      SMS_RATE_LIMIT_PER_SEC: 100
+      SMS_PROVIDER_MODE: ${SMS_PROVIDER_MODE:-simulator}
+      SMS_RATE_LIMIT_PER_SEC: ${SMS_RATE_LIMIT_PER_SEC:-100}
       WA_RECEIPT_URL: http://notification-service:3005/api/notifications/whatsapp-receipt
     depends_on:
       notification-service: { condition: service_started }

@@ -73,6 +73,66 @@ export async function insertOutboxEvent(client: PoolClient | Pool, ev: OutboxIns
 }
 
 /**
+ * High-throughput multi-row outbox batch insert via PostgreSQL UNNEST for 9-lakh scale pipelines.
+ */
+export async function insertOutboxEventsBatch(client: PoolClient | Pool, events: OutboxInsert[]): Promise<string[]> {
+  if (events.length === 0) return [];
+  const defaultCorr = getCorrelationId();
+  const ids: string[] = [];
+  const routingKeys: string[] = [];
+  const eventTypes: string[] = [];
+  const versions: number[] = [];
+  const correlationIds: string[] = [];
+  const producers: string[] = [];
+  const payloads: string[] = [];
+  const priorities: number[] = [];
+  const occurredAts: Array<string | null> = [];
+
+  for (const ev of events) {
+    const id = ev.eventId ?? randomUUID();
+    ids.push(id);
+    routingKeys.push(ev.routingKey);
+    eventTypes.push(ev.eventType);
+    versions.push(ev.version ?? 1);
+    correlationIds.push(ev.correlationId ?? defaultCorr);
+    producers.push(ev.producer);
+    payloads.push(JSON.stringify(ev.payload));
+    priorities.push(ev.priority ?? 1);
+    occurredAts.push(ev.occurredAt ?? null);
+  }
+
+  await client.query(
+    `INSERT INTO outbox_events (
+       id, routing_key, event_type, version, correlation_id, producer, payload, priority, occurred_at
+     )
+     SELECT
+       u.id::uuid,
+       u.routing_key,
+       u.event_type,
+       u.version,
+       u.correlation_id,
+       u.producer,
+       u.payload::jsonb,
+       u.priority,
+       COALESCE(u.occurred_at::timestamptz, NOW())
+     FROM UNNEST(
+       $1::text[],
+       $2::text[],
+       $3::text[],
+       $4::int[],
+       $5::text[],
+       $6::text[],
+       $7::text[],
+       $8::int[],
+       $9::text[]
+     ) AS u(id, routing_key, event_type, version, correlation_id, producer, payload, priority, occurred_at)`,
+    [ids, routingKeys, eventTypes, versions, correlationIds, producers, payloads, priorities, occurredAts],
+  );
+
+  return ids;
+}
+
+/**
  * Marks an incoming event as processed inside the consumer's DB transaction.
  * Returns true if this consumer has NOT seen this eventId yet; false if duplicate.
  */
@@ -92,11 +152,12 @@ export async function claimEventIdempotent(
 }
 
 /**
- * Polls unpublished outbox rows and dispatches them to RabbitMQ safely using FOR UPDATE SKIP LOCKED.
+ * Polls unpublished outbox rows and dispatches them to RabbitMQ safely using
+ * FOR UPDATE SKIP LOCKED + RabbitMQ publisher confirms before marking published.
  */
 export function startOutboxRelay(
   pool: Pool,
-  channel: amqp.Channel,
+  channel: amqp.ConfirmChannel,
   intervalMs = 200,
 ): { stop: () => void; flushOnce: () => Promise<number> } {
   let stopped = false;
@@ -128,6 +189,7 @@ export function startOutboxRelay(
          FOR UPDATE SKIP LOCKED`,
       );
 
+      const publishedIds: string[] = [];
       for (const row of rows) {
         const envelope: EventEnvelope = {
           eventId: row.id,
@@ -138,9 +200,15 @@ export function startOutboxRelay(
           producer: row.producer,
           payload: row.payload,
         };
-        publishEvent(chOrThrow(channel), row.routing_key, envelope, row.priority);
-        await client.query(`UPDATE outbox_events SET published_at = NOW() WHERE id = $1`, [row.id]);
-        count += 1;
+        await publishEvent(chOrThrow(channel), row.routing_key, envelope, row.priority);
+        publishedIds.push(row.id);
+      }
+      if (publishedIds.length > 0) {
+        await client.query(
+          `UPDATE outbox_events SET published_at = NOW() WHERE id = ANY($1::uuid[])`,
+          [publishedIds],
+        );
+        count = publishedIds.length;
       }
       await client.query('COMMIT');
     } catch (err) {
@@ -168,7 +236,7 @@ export function startOutboxRelay(
   };
 }
 
-function chOrThrow(ch: amqp.Channel): amqp.Channel {
+function chOrThrow(ch: amqp.ConfirmChannel): amqp.ConfirmChannel {
   if (!ch) throw new Error('RabbitMQ channel unavailable');
   return ch;
 }

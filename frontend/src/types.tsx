@@ -6,6 +6,7 @@ export interface AuthState {
   token: string;
   userId: string;
   role: Role;
+  name?: string;
 }
 
 export interface PopupState {
@@ -22,6 +23,29 @@ export interface QuestionKeyDraft {
   dropped: boolean;
 }
 
+export interface TelemetryService {
+  name: string;
+  healthy: boolean;
+  latencyMs: number;
+  status?: string;
+  checks?: Record<string, string>;
+  pool?: { total: number; idle: number; waiting: number };
+  error?: string;
+}
+
+export interface SystemTelemetry {
+  timestamp: string;
+  services: TelemetryService[];
+  resultsOutbox?: { pending: number; total: number };
+}
+
+export const DEMO_PASSWORDS: Record<Role, string> = {
+  candidate: 'Cand@2026',
+  admin: 'Admin@2026',
+  reviewer: 'Review@2026',
+  department: 'Dept@2026',
+};
+
 export function StatusBadge({ value }: { value: unknown }) {
   const str = String(value ?? 'N/A');
   const upper = str.toUpperCase();
@@ -37,7 +61,9 @@ export function StatusBadge({ value }: { value: unknown }) {
     upper === 'ACTIVE' ||
     upper === 'COMPLETED' ||
     upper === 'FINAL' ||
-    upper === 'PRESENT'
+    upper === 'PRESENT' ||
+    upper === 'READY' ||
+    upper === 'OK'
       ? 'badge badge-ok'
       : upper === 'INVALID' ||
           upper === 'CORRUPT' ||
@@ -47,7 +73,9 @@ export function StatusBadge({ value }: { value: unknown }) {
           upper === 'CANCELLED' ||
           upper === 'FLAGGED_ABSENT' ||
           upper === 'ABSENT' ||
-          upper === 'DROPPED'
+          upper === 'DROPPED' ||
+          upper === 'UNREACHABLE' ||
+          upper === 'DEGRADED'
         ? 'badge badge-err'
         : upper === 'QUEUED' ||
             upper === 'PENDING' ||

@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual, createHash } from 'node:crypto';
+import { createHmac, timingSafeEqual, createHash, scryptSync, randomBytes } from 'node:crypto';
 
 export function hmacSign(payload: string, secret: string): string {
   return createHmac('sha256', secret).update(payload).digest('hex');
@@ -18,6 +18,26 @@ export function hmacVerify(payload: string, signatureHex: string, secret: string
 
 export function sha256Hex(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
+}
+
+/**
+ * Generates a salted scrypt password hash suitable for production credential verification.
+ */
+export function hashPassword(password: string, saltHex?: string): string {
+  const salt = saltHex ?? randomBytes(16).toString('hex');
+  const derived = scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, expectedHex] = parts;
+  if (!salt || !expectedHex || !/^[0-9a-f]+$/i.test(expectedHex)) return false;
+  const derived = scryptSync(password, salt, 64);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return timingSafeEqual(derived, expected);
 }
 
 export interface QrPayload {

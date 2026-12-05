@@ -1,14 +1,20 @@
 import express from 'express';
 import cors from 'cors';
-import { Pool } from 'pg';
 import { Redis } from 'ioredis';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  assertProductionConfig,
   correlationMiddleware,
+  createDbPool,
+  createSafeErrorHandler,
+  getCorsOptions,
+  hashPassword,
+  verifyPassword,
   Logger,
   issueToken,
   requireAuth,
+  requireSecret,
   assertCandidateAccess,
   SystemClock,
   connectBroker,
@@ -18,32 +24,41 @@ import {
   claimEventIdempotent,
   ObjectStore,
   hmacVerify,
+  registerGracefulShutdown,
+  registerObservabilityRoutes,
+  resolvePaymentProviderBase,
+  securityHeadersMiddleware,
   QUEUES,
   type ObjectionResolvedPayload,
 } from '@parikshahub/shared';
 import { runMigrations } from './db/migrate.js';
 
+assertProductionConfig();
+
 const logger = new Logger('application-service');
 const PORT = Number(process.env.PORT ?? 3001);
-const SIMULATOR_URL = process.env.SIMULATOR_URL ?? 'http://simulators:3010';
-const GW_SECRET = process.env.GATEWAY_WEBHOOK_SECRET ?? 'pariksha-gw-hmac-secret-change-in-prod';
+const GW_SECRET = requireSecret('GATEWAY_WEBHOOK_SECRET', 'pariksha-gw-hmac-secret-change-in-prod');
+const PAYMENT_BASE = resolvePaymentProviderBase();
 
-const pool = new Pool({
-  host: process.env.POSTGRES_HOST ?? 'localhost',
-  port: Number(process.env.POSTGRES_PORT ?? 5432),
-  user: process.env.POSTGRES_USER ?? 'pariksha',
-  password: process.env.POSTGRES_PASSWORD ?? 'pariksha_secret',
-  database: process.env.POSTGRES_DB ?? 'pariksha_applications',
-});
-
+const pool = createDbPool('pariksha_applications');
 const redis = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379');
 const clock = new SystemClock(redis);
 const s3 = new ObjectStore();
 
+let brokerHealthy = false;
+
 const app = express();
-app.use(cors());
-app.use(express.json({ limit: '5mb' }));
+app.use(securityHeadersMiddleware);
+app.use(cors(getCorsOptions()));
+app.use(express.json({ limit: '8mb' }));
 app.use(correlationMiddleware);
+
+registerObservabilityRoutes(app, {
+  serviceName: 'application-service',
+  pool,
+  redis,
+  brokerHealthy: () => brokerHealthy,
+});
 
 app.get('/health', async (_req, res) => {
   try {
@@ -54,37 +69,153 @@ app.get('/health', async (_req, res) => {
   }
 });
 
-// --- Auth ---
-const LoginSchema = z.object({
-  userId: z.string().min(1),
-  role: z.enum(['candidate', 'admin', 'reviewer', 'department', 'service']),
-  name: z.string().optional(),
-  departmentId: z.string().optional(),
+// --- Credentialed Auth & Candidate Self-Registration ---
+const RegisterSchema = z.object({
+  candidateId: z
+    .string()
+    .min(3)
+    .max(40)
+    .regex(/^[A-Za-z0-9_-]+$/, 'Candidate ID may only contain letters, numbers, - and _'),
+  name: z.string().min(2).max(120),
+  password: z.string().min(6).max(128),
 });
 
-app.post('/api/auth/login', (req, res) => {
-  const parsed = LoginSchema.safeParse(req.body);
+app.post('/api/auth/register', async (req, res) => {
+  const parsed = RegisterSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.flatten() });
     return;
   }
-  const { userId, role, name, departmentId } = parsed.data;
-  const token = issueToken({ sub: userId, role, name, departmentId });
-  res.json({ token, user: { sub: userId, role, name, departmentId } });
+  const { candidateId, name, password } = parsed.data;
+  const passwordHash = hashPassword(password);
+
+  try {
+    const existing = await pool.query('SELECT user_id FROM users WHERE user_id = $1', [candidateId]);
+    if (existing.rowCount && existing.rowCount > 0) {
+      res.status(409).json({ error: `Account '${candidateId}' is already registered. Please sign in.` });
+      return;
+    }
+
+    await pool.query(
+      `INSERT INTO users (user_id, role, name, department_id, password_hash)
+       VALUES ($1, 'candidate', $2, NULL, $3)`,
+      [candidateId, name, passwordHash],
+    );
+
+    const token = issueToken({ sub: candidateId, role: 'candidate', name });
+    res.status(201).json({
+      token,
+      user: { sub: candidateId, role: 'candidate', name },
+    });
+  } catch (err) {
+    logger.error('Registration error', { error: (err as Error).message });
+    res.status(500).json({ error: 'Registration failed' });
+  }
 });
+
+const LoginSchema = z.object({
+  userId: z.string().min(1),
+  password: z.string().min(1),
+  role: z.enum(['candidate', 'admin', 'reviewer', 'department', 'service']).optional(),
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const parsed = LoginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Provide both userId and password' });
+    return;
+  }
+  const { userId, password, role: requestedRole } = parsed.data;
+
+  try {
+    const { rows } = await pool.query<{
+      user_id: string;
+      role: 'candidate' | 'admin' | 'reviewer' | 'department' | 'service';
+      name: string;
+      department_id: string | null;
+      password_hash: string;
+    }>('SELECT user_id, role, name, department_id, password_hash FROM users WHERE user_id = $1', [userId]);
+
+    if (rows.length === 0) {
+      res.status(401).json({ error: 'Invalid user ID or password' });
+      return;
+    }
+    const user = rows[0];
+    if (!verifyPassword(password, user.password_hash)) {
+      res.status(401).json({ error: 'Invalid user ID or password' });
+      return;
+    }
+    if (requestedRole && requestedRole !== user.role) {
+      res.status(403).json({ error: `Account '${userId}' does not hold role '${requestedRole}'` });
+      return;
+    }
+
+    const token = issueToken({
+      sub: user.user_id,
+      role: user.role,
+      name: user.name,
+      departmentId: user.department_id ?? undefined,
+    });
+    res.json({
+      token,
+      user: {
+        sub: user.user_id,
+        role: user.role,
+        name: user.name,
+        departmentId: user.department_id ?? undefined,
+      },
+    });
+  } catch (err) {
+    logger.error('Login error', { error: (err as Error).message });
+    res.status(500).json({ error: 'Authentication service error' });
+  }
+});
+
+function detectImageMeta(buf: Buffer): { ext: string; mime: string; valid: boolean } {
+  if (buf.length === 0 || buf.length > 5 * 1024 * 1024) {
+    return { ext: 'bin', mime: 'application/octet-stream', valid: false };
+  }
+  if (buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return { ext: 'png', mime: 'image/png', valid: true };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { ext: 'jpg', mime: 'image/jpeg', valid: true };
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return { ext: 'webp', mime: 'image/webp', valid: true };
+  }
+  const head = buf.subarray(0, 256).toString('utf8').trimStart();
+  if (head.startsWith('<svg') || (head.startsWith('<?xml') && head.includes('<svg'))) {
+    // Reject SVG containing embedded script tags
+    const full = buf.toString('utf8').toLowerCase();
+    if (full.includes('<script')) {
+      return { ext: 'svg', mime: 'image/svg+xml', valid: false };
+    }
+    return { ext: 'svg', mime: 'image/svg+xml', valid: true };
+  }
+  return { ext: 'bin', mime: 'application/octet-stream', valid: false };
+}
+
+function buildDefaultSvgPhoto(candidateId: string, label = candidateId, bg = '#dbeafe', fg = '#1e3a8a'): Buffer {
+  return Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="140"><rect width="120" height="140" fill="${bg}"/><text x="10" y="75" font-size="14" fill="${fg}">${label.replace(/[<>&"]/g, '')}</text></svg>`,
+    'utf8',
+  );
+}
 
 // --- Applications ---
 const CreateApplicationSchema = z.object({
-  candidateId: z.string().min(1),
-  name: z.string().min(1),
+  candidateId: z.string().min(1).max(40),
+  name: z.string().min(1).max(120),
   dob: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  phone: z.string().min(5),
+  phone: z.string().min(5).max(20),
   email: z.string().email(),
   districtPrefs: z.tuple([z.string().min(1), z.string().min(1), z.string().min(1)]),
   needsGroundFloor: z.boolean().default(false),
   needsScribe: z.boolean().default(false),
   feeWaived: z.boolean().default(false),
   photoBase64: z.string().optional(),
+  password: z.string().min(6).max(128).optional(),
 });
 
 app.post('/api/applications', requireAuth('candidate', 'admin'), async (req, res) => {
@@ -99,14 +230,24 @@ app.post('/api/applications', requireAuth('candidate', 'admin'), async (req, res
     return;
   }
 
-  const photoKey = `photos/${data.candidateId}/v1-${randomUUID().slice(0, 8)}.svg`;
-  const photoContent = data.photoBase64
-    ? Buffer.from(data.photoBase64, 'base64')
-    : Buffer.from(
-        `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="140"><rect width="120" height="140" fill="#dbeafe"/><text x="10" y="75" font-size="14" fill="#1e3a8a">${data.candidateId}</text></svg>`,
-        'utf8',
-      );
-  await s3.putObject(photoKey, photoContent, data.photoBase64 ? 'image/png' : 'image/svg+xml');
+  let photoContent: Buffer;
+  let ext = 'svg';
+  let mime = 'image/svg+xml';
+  if (data.photoBase64) {
+    photoContent = Buffer.from(data.photoBase64, 'base64');
+    const meta = detectImageMeta(photoContent);
+    if (!meta.valid) {
+      res.status(400).json({ error: 'Invalid photo image. Upload PNG, JPEG, WEBP, or SVG under 5MB.' });
+      return;
+    }
+    ext = meta.ext;
+    mime = meta.mime;
+  } else {
+    photoContent = buildDefaultSvgPhoto(data.candidateId);
+  }
+
+  const photoKey = `photos/${data.candidateId}/v1-${randomUUID().slice(0, 8)}.${ext}`;
+  await s3.putObject(photoKey, photoContent, mime);
 
   const nowIso = await clock.nowIso();
   const applicationId = `APP-${data.candidateId}`;
@@ -120,6 +261,17 @@ app.post('/api/applications', requireAuth('candidate', 'admin'), async (req, res
       await client.query('ROLLBACK');
       res.status(409).json({ error: 'Application already exists for candidate', application: existing.rows[0] });
       return;
+    }
+
+    // Ensure a credentialed user row exists if admin created this candidate directly
+    if (data.password || req.user?.role === 'admin') {
+      const pw = data.password ?? process.env.DEMO_CANDIDATE_PASSWORD ?? 'Cand@2026';
+      await client.query(
+        `INSERT INTO users (user_id, role, name, department_id, password_hash)
+         VALUES ($1, 'candidate', $2, NULL, $3)
+         ON CONFLICT (user_id) DO NOTHING`,
+        [data.candidateId, data.name, hashPassword(pw)],
+      );
     }
 
     const inserted = await client.query(
@@ -155,6 +307,8 @@ app.post('/api/applications', requireAuth('candidate', 'admin'), async (req, res
         candidateId: data.candidateId,
         name: data.name,
         dob: data.dob,
+        phone: data.phone,
+        email: data.email,
         districtPrefs: data.districtPrefs,
         needsGroundFloor: data.needsGroundFloor,
         needsScribe: data.needsScribe,
@@ -192,13 +346,29 @@ app.post('/api/applications', requireAuth('candidate', 'admin'), async (req, res
   }
 });
 
-// Admin/service list of eligible applications for deterministic allocation
+// Admin/service list of eligible applications for deterministic allocation (keyset or paginated)
 app.get('/api/applications', requireAuth('admin', 'service', 'reviewer'), async (req, res) => {
   const onlyEligible = req.query.eligible === 'true';
-  const sql = onlyEligible
-    ? `SELECT * FROM applications WHERE fee_status IN ('PAID', 'WAIVED') ORDER BY submitted_at ASC, id ASC`
-    : `SELECT * FROM applications ORDER BY submitted_at ASC, id ASC LIMIT 500`;
-  const { rows } = await pool.query(sql);
+  const limit = Math.min(Number(req.query.limit ?? 5000), 10000);
+  const afterId = typeof req.query.afterId === 'string' ? req.query.afterId : '';
+
+  if (onlyEligible) {
+    const { rows } = afterId
+      ? await pool.query(
+          `SELECT * FROM applications WHERE fee_status IN ('PAID', 'WAIVED') AND id > $1 ORDER BY id ASC LIMIT $2`,
+          [afterId, limit],
+        )
+      : await pool.query(
+          `SELECT * FROM applications WHERE fee_status IN ('PAID', 'WAIVED') ORDER BY submitted_at ASC, id ASC LIMIT $1`,
+          [limit],
+        );
+    res.json({ applications: rows, count: rows.length });
+    return;
+  }
+
+  const { rows } = await pool.query(`SELECT * FROM applications ORDER BY submitted_at ASC, id ASC LIMIT $1`, [
+    Math.min(limit, 500),
+  ]);
   res.json({ applications: rows, count: rows.length });
 });
 
@@ -229,7 +399,15 @@ app.get('/api/applications/:candidateId/photo', requireAuth('candidate', 'admin'
   }
   const key = rows[0].photo_object_key as string;
   const buf = await s3.getObject(key);
-  res.setHeader('Content-Type', key.endsWith('.svg') ? 'image/svg+xml' : 'image/png');
+  const contentType = key.endsWith('.svg')
+    ? 'image/svg+xml'
+    : key.endsWith('.jpg')
+      ? 'image/jpeg'
+      : key.endsWith('.webp')
+        ? 'image/webp'
+        : 'image/png';
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Cache-Control', 'private, max-age=60');
   res.send(buf);
 });
 
@@ -246,10 +424,9 @@ app.patch('/api/applications/:candidateId/photo', requireAuth('candidate', 'admi
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const current = await client.query(
-      'SELECT id, photo_version FROM applications WHERE candidate_id = $1 FOR UPDATE',
-      [candidateId],
-    );
+    const current = await client.query('SELECT id, photo_version FROM applications WHERE candidate_id = $1 FOR UPDATE', [
+      candidateId,
+    ]);
     if (current.rowCount === 0) {
       await client.query('ROLLBACK');
       res.status(404).json({ error: 'Application not found' });
@@ -257,14 +434,25 @@ app.patch('/api/applications/:candidateId/photo', requireAuth('candidate', 'admi
     }
 
     const nextVersion = Number(current.rows[0].photo_version) + 1;
-    const photoKey = `photos/${candidateId}/v${nextVersion}-${randomUUID().slice(0, 8)}.svg`;
-    const photoContent = photoBase64
-      ? Buffer.from(photoBase64, 'base64')
-      : Buffer.from(
-          `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="140"><rect width="120" height="140" fill="#dcfce7"/><text x="10" y="75" font-size="14" fill="#166534">${candidateId} v${nextVersion}</text></svg>`,
-          'utf8',
-        );
-    await s3.putObject(photoKey, photoContent, photoBase64 ? 'image/png' : 'image/svg+xml');
+    let photoContent: Buffer;
+    let ext = 'svg';
+    let mime = 'image/svg+xml';
+    if (photoBase64) {
+      photoContent = Buffer.from(photoBase64, 'base64');
+      const meta = detectImageMeta(photoContent);
+      if (!meta.valid) {
+        await client.query('ROLLBACK');
+        res.status(400).json({ error: 'Invalid photo image. Upload PNG, JPEG, WEBP, or SVG under 5MB.' });
+        return;
+      }
+      ext = meta.ext;
+      mime = meta.mime;
+    } else {
+      photoContent = buildDefaultSvgPhoto(candidateId, `${candidateId} v${nextVersion}`, '#dcfce7', '#166534');
+    }
+
+    const photoKey = `photos/${candidateId}/v${nextVersion}-${randomUUID().slice(0, 8)}.${ext}`;
+    await s3.putObject(photoKey, photoContent, mime);
 
     const updated = await client.query(
       `UPDATE applications SET photo_object_key = $1, photo_version = $2, updated_at = $3::timestamptz
@@ -336,11 +524,10 @@ app.post('/api/payments/fee/initiate', requireAuth('candidate', 'admin'), async 
     }
 
     const paymentId = `PAY-${randomUUID().slice(0, 12)}`;
-    // Create order at simulator gateway with idempotency key
     let gatewayOrderId = `GW-${paymentId}`;
     let timedOut = false;
     try {
-      const gwResp = await fetch(`${SIMULATOR_URL}/sim/payment/orders`, {
+      const gwResp = await fetch(`${PAYMENT_BASE}/sim/payment/orders`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -359,7 +546,6 @@ app.post('/api/payments/fee/initiate', requireAuth('candidate', 'admin'), async 
         timedOut = true;
       }
     } catch {
-      // Gateway timed out on initial request (Scenario 1)
       timedOut = true;
     }
 
@@ -383,7 +569,7 @@ app.post('/api/payments/fee/initiate', requireAuth('candidate', 'admin'), async 
 
 async function queryGatewayStatus(merchantOrderId: string): Promise<{ status: string; chargeCount: number }> {
   try {
-    const resp = await fetch(`${SIMULATOR_URL}/sim/payment/orders/${merchantOrderId}/status`, {
+    const resp = await fetch(`${PAYMENT_BASE}/sim/payment/orders/${merchantOrderId}/status`, {
       signal: AbortSignal.timeout(2500),
     });
     if (!resp.ok) return { status: 'UNKNOWN', chargeCount: 0 };
@@ -394,18 +580,20 @@ async function queryGatewayStatus(merchantOrderId: string): Promise<{ status: st
 }
 
 app.post('/api/payments/gateway/callback', async (req, res) => {
-  const { merchantOrderId, gatewayOrderId, status, signature } = req.body as {
+  const { merchantOrderId, gatewayOrderId, status, signature: bodySignature } = req.body as {
     merchantOrderId: string;
     gatewayOrderId?: string;
     status: 'SUCCESS' | 'FAILED';
     signature?: string;
   };
+  const signature = req.header('x-gateway-signature') || bodySignature;
+
   if (!merchantOrderId || !status) {
     res.status(400).json({ error: 'Missing merchantOrderId or status' });
     return;
   }
-  if (signature && !hmacVerify(`${merchantOrderId}:${status}`, signature, GW_SECRET)) {
-    res.status(401).json({ error: 'Invalid gateway callback signature' });
+  if (!signature || !hmacVerify(`${merchantOrderId}:${status}`, signature, GW_SECRET)) {
+    res.status(401).json({ error: 'Missing or invalid gateway callback signature' });
     return;
   }
 
@@ -421,15 +609,14 @@ app.post('/api/payments/gateway/callback', async (req, res) => {
     }
     const ord = ordRes.rows[0];
     if (ord.status === 'PAID') {
-      // Idempotent duplicate callback handling (Scenario 1: callback arrives twice, 1hr late)
       await client.query('COMMIT');
       res.json({ status: 'ALREADY_PAID', duplicateIgnored: true, paymentId: ord.id });
       return;
     }
 
-    // Cross-check with gateway status query if callback disagrees or says FAILED
+    // Authoritative status query cross-check against payment gateway
     const gwQuery = await queryGatewayStatus(merchantOrderId);
-    const effectivePaid = status === 'SUCCESS' || gwQuery.status === 'SUCCESS';
+    const effectivePaid = gwQuery.status === 'SUCCESS' || (status === 'SUCCESS' && gwQuery.status === 'UNKNOWN');
 
     if (effectivePaid) {
       await client.query(
@@ -479,7 +666,6 @@ app.post('/api/payments/gateway/callback', async (req, res) => {
 
 app.post('/api/payments/:paymentId/reconcile', requireAuth('candidate', 'admin', 'service'), async (req, res) => {
   const { paymentId } = req.params;
-  const gwQuery = await queryGatewayStatus(paymentId);
   const nowIso = await clock.nowIso();
 
   const client = await pool.connect();
@@ -492,6 +678,13 @@ app.post('/api/payments/:paymentId/reconcile', requireAuth('candidate', 'admin',
       return;
     }
     const ord = ordRes.rows[0];
+    if (!assertCandidateAccess(req, ord.candidate_id)) {
+      await client.query('ROLLBACK');
+      res.status(403).json({ error: 'Access denied' });
+      return;
+    }
+
+    const gwQuery = await queryGatewayStatus(paymentId);
     if (ord.status !== 'PAID' && gwQuery.status === 'SUCCESS') {
       await client.query(`UPDATE payment_orders SET status = 'PAID', paid_at = $1::timestamptz WHERE id = $2`, [
         nowIso,
@@ -577,7 +770,6 @@ app.post('/api/objections', requireAuth('candidate', 'admin'), async (req, res) 
       return;
     }
 
-    // Charge ₹100 objection fee idempotently
     await client.query(
       `INSERT INTO payment_orders (id, candidate_id, purpose, reference_id, amount_inr, idempotency_key, status, paid_at)
        VALUES ($1,$2,'OBJECTION_FEE',$3,100,$4,'PAID',$5::timestamptz)
@@ -649,20 +841,20 @@ async function handleObjectionResolved(payload: ObjectionResolvedPayload, eventI
       return;
     }
     const obj = objRes.rows[0];
-    await client.query(
-      `UPDATE objections SET resolution_status = $1, resolved_at = $2::timestamptz WHERE id = $3`,
-      [payload.status, payload.resolvedAt, payload.objectionId],
-    );
+    await client.query(`UPDATE objections SET resolution_status = $1, resolved_at = $2::timestamptz WHERE id = $3`, [
+      payload.status,
+      payload.resolvedAt,
+      payload.objectionId,
+    ]);
 
     if (payload.status === 'UPHELD' && obj.refund_status === 'NONE') {
-      // Check refund_ledger PK to guarantee single refund even across replays
       const existingRefund = await client.query('SELECT 1 FROM refund_ledger WHERE objection_id = $1', [
         payload.objectionId,
       ]);
       if (existingRefund.rowCount === 0) {
         let gatewayRefundId = `REF-${payload.objectionId}`;
         try {
-          const rfResp = await fetch(`${SIMULATOR_URL}/sim/payment/refunds`, {
+          const rfResp = await fetch(`${PAYMENT_BASE}/sim/payment/refunds`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
@@ -685,10 +877,10 @@ async function handleObjectionResolved(payload: ObjectionResolvedPayload, eventI
            VALUES ($1,$2,$3,$4,$5) ON CONFLICT (objection_id) DO NOTHING`,
           [payload.objectionId, obj.payment_id, obj.candidate_id, payload.amountInr ?? 100, gatewayRefundId],
         );
-        await client.query(
-          `UPDATE objections SET refund_status = 'REFUNDED', refund_gateway_id = $1 WHERE id = $2`,
-          [gatewayRefundId, payload.objectionId],
-        );
+        await client.query(`UPDATE objections SET refund_status = 'REFUNDED', refund_gateway_id = $1 WHERE id = $2`, [
+          gatewayRefundId,
+          payload.objectionId,
+        ]);
         await insertOutboxEvent(client, {
           routingKey: 'objection.refunded.v1',
           eventType: 'objection.refunded',
@@ -713,11 +905,14 @@ async function handleObjectionResolved(payload: ObjectionResolvedPayload, eventI
   }
 }
 
+app.use(createSafeErrorHandler(logger));
+
 async function main(): Promise<void> {
   await runMigrations(pool);
   await s3.ensureBucket();
   const broker = await connectBroker();
-  startOutboxRelay(pool, broker.channel);
+  brokerHealthy = true;
+  const relay = startOutboxRelay(pool, broker.channel);
 
   await consumeQueue<ObjectionResolvedPayload>(
     broker.channel,
@@ -730,8 +925,16 @@ async function main(): Promise<void> {
     { prefetch: 20 },
   );
 
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     logger.info(`application-service listening on port ${PORT}`);
+  });
+
+  registerGracefulShutdown(logger, async () => {
+    relay.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await broker.connection.close().catch(() => {});
+    await pool.end();
+    redis.disconnect();
   });
 }
 

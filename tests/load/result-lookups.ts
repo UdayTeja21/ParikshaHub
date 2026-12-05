@@ -46,10 +46,11 @@ async function runStage(concurrency: number, totalRequests: number, token: strin
 
 async function main() {
   const candidateId = process.env.LOAD_CANDIDATE_ID ?? 'CAND-001';
+  const password = process.env.DEMO_CANDIDATE_PASSWORD ?? 'Cand@2026';
   const loginRes = await fetch(`${BASE}/api/auth/login`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ userId: candidateId, role: 'candidate' }),
+    body: JSON.stringify({ userId: candidateId, password, role: 'candidate' }),
   }).then((r) => r.json() as Promise<{ token: string }>);
 
   console.log(`\n=== ParikshaHub Scaled-Down Result Lookup Load Test (${BASE}) ===`);

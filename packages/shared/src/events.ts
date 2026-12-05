@@ -27,6 +27,8 @@ export interface ApplicationSubmittedPayload {
   candidateId: string;
   name: string;
   dob: string; // YYYY-MM-DD
+  phone?: string;
+  email?: string;
   districtPrefs: [string, string, string];
   needsGroundFloor: boolean;
   needsScribe: boolean;
@@ -157,6 +159,9 @@ export interface NormalisationComputedPayload {
   overallMean: number;
   overallStdDev: number;
   shiftStats: Record<string, { mean: number; stdDev: number; count: number }>;
+  batchIndex?: number;
+  totalBatches?: number;
+  totalCandidates?: number;
   scores: Array<{
     candidateId: string;
     shiftId: string;
@@ -184,7 +189,7 @@ export interface ResultPublishedPayload {
 
 export interface NotificationRequestedPayload {
   candidateId: string;
-  eventType: 'ADMIT_CARD_READY' | 'ADMIT_CARD_REISSUED' | 'RESULT_PUBLISHED' | 'RESULT_REVISED';
+  eventType: 'ADMIT_CARD_READY' | 'ADMIT_CARD_REISSUED' | 'RESULT_PUBLISHED' | 'RESULT_REVISED' | 'CUSTOM_SMS';
   revision: number;
   title: string;
   message: string;
@@ -194,6 +199,7 @@ export interface NotificationRequestedPayload {
 
 export const EXCHANGE_EVENTS = 'pariksha.events';
 export const EXCHANGE_DLX = 'pariksha.dlx';
+export const EXCHANGE_RETRY = 'pariksha.retry';
 
 export const QUEUES = {
   ALLOCATION_JOBS: 'q.allocation.jobs',

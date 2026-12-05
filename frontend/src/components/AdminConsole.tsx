@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { apiFetch, StatusBadge, type AuthState, type QuestionKeyDraft } from '../types';
+import { apiFetch, StatusBadge, type AuthState, type QuestionKeyDraft, type SystemTelemetry } from '../types';
 
 interface AdminConsoleProps {
   auth: AuthState | null;
@@ -10,6 +10,8 @@ interface AdminConsoleProps {
   scoringStatus: Record<string, any> | null;
   meritEntries: Array<Record<string, any>>;
   deptDeliveries: Array<Record<string, any>>;
+  telemetry?: SystemTelemetry | null;
+  smsLogs?: Record<string, any> | null;
   onSwitchToAdmin: () => Promise<void>;
   onRefresh: () => Promise<void>;
   onClockRefresh: () => Promise<void>;
@@ -39,6 +41,8 @@ export function AdminConsole({
   scoringStatus,
   meritEntries,
   deptDeliveries,
+  telemetry,
+  smsLogs,
   onSwitchToAdmin,
   onRefresh,
   onClockRefresh,
@@ -66,6 +70,13 @@ export function AdminConsole({
   const [pubRev, setPubRev] = useState(1);
   const [pubReason, setPubReason] = useState('Final Result Publication');
   const [pubAt, setPubAt] = useState('');
+
+  // Dynamic SMS Dispatch state
+  const [smsTargetCand, setSmsTargetCand] = useState('CAND-001');
+  const [smsPhoneOverride, setSmsPhoneOverride] = useState('');
+  const [smsTitle, setSmsTitle] = useState('Exam Centre & Reporting Reminder');
+  const [smsMessage, setSmsMessage] = useState('Please carry your QR-verified E-Admit Card and original Photo ID 30 mins before shift start.');
+  const [smsBroadcastAll, setSmsBroadcastAll] = useState(false);
 
   // Dynamic OMR Hub & Offline Attendance state
   const [scanCandId, setScanCandId] = useState('');
@@ -153,6 +164,49 @@ export function AdminConsole({
           <div style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>HMAC-SHA256 Signed</div>
         </div>
       </div>
+
+      {/* Live Microservice Telemetry & Readiness */}
+      {isAdmin && telemetry && (
+        <div className="card">
+          <div className="card-title">
+            <span>Live Microservice Health & Pool Telemetry</span>
+            <span style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>
+              Outbox Pending: <strong>{telemetry.resultsOutbox?.pending ?? 0}</strong> · Updated{' '}
+              {new Date(telemetry.timestamp).toLocaleTimeString()}
+            </span>
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Service</th>
+                  <th>Readiness</th>
+                  <th>Postgres</th>
+                  <th>Redis</th>
+                  <th>RabbitMQ</th>
+                  <th>DB Pool (Tot/Idle/Wait)</th>
+                  <th>Latency</th>
+                </tr>
+              </thead>
+              <tbody>
+                {telemetry.services.map((s) => (
+                  <tr key={s.name}>
+                    <td><strong>{s.name}</strong></td>
+                    <td><StatusBadge value={s.healthy ? 'READY' : 'DEGRADED'} /></td>
+                    <td>{s.checks?.postgres ?? '-'}</td>
+                    <td>{s.checks?.redis ?? '-'}</td>
+                    <td>{s.checks?.rabbitmq ?? 'N/A'}</td>
+                    <td>
+                      {s.pool ? `${s.pool.total} / ${s.pool.idle} / ${s.pool.waiting}` : '-'}
+                    </td>
+                    <td>{s.latencyMs} ms</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* Controller Operations */}
       <div className="card">
@@ -799,6 +853,129 @@ export function AdminConsole({
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {/* SMS & WhatsApp Dispatch Center */}
+      {isAdmin && (
+        <div className="card">
+          <div className="card-title">
+            <span>SMS &amp; WhatsApp Notification Dispatch Center</span>
+            <span style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>
+              Provider: <strong>{String(smsLogs?.providerMode ?? notifStats?.providerMode ?? 'simulator').toUpperCase()}</strong> ·
+              Limit: <strong>{smsLogs?.rateLimitPerSec ?? 100}/s</strong> ·
+              Synced Contacts: <strong>{smsLogs?.contactsCount ?? 0}</strong>
+            </span>
+          </div>
+          <p className="card-subtitle">
+            Dispatch real-time SMS alerts through the transactional outbox, RabbitMQ queue, and Redis rate limiter with automatic WhatsApp silent-drop fallback.
+          </p>
+
+          <div className="form-grid" style={{ marginBottom: 12 }}>
+            <div className="field">
+              <label>Target Candidate ID (Optional if Phone given)</label>
+              <input
+                value={smsTargetCand}
+                disabled={smsBroadcastAll}
+                onChange={(e) => setSmsTargetCand(e.target.value)}
+                placeholder="CAND-001 or leave blank for direct phone"
+              />
+            </div>
+            <div className="field">
+              <label>Mobile Number (Direct SMS or Override)</label>
+              <input
+                value={smsPhoneOverride}
+                disabled={smsBroadcastAll}
+                onChange={(e) => setSmsPhoneOverride(e.target.value)}
+                placeholder="e.g. 9347973224 or +919347973224"
+              />
+            </div>
+            <div className="field">
+              <label>Alert Title</label>
+              <input value={smsTitle} onChange={(e) => setSmsTitle(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>Custom SMS Message Body</label>
+              <input value={smsMessage} onChange={(e) => setSmsMessage(e.target.value)} />
+            </div>
+          </div>
+
+          <div className="btn-row" style={{ marginBottom: 14, alignItems: 'center' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.84rem', marginRight: 8 }}>
+              <input
+                type="checkbox"
+                checked={smsBroadcastAll}
+                onChange={(e) => setSmsBroadcastAll(e.target.checked)}
+              />
+              Broadcast to All Registered Candidates ({smsLogs?.contactsCount ?? 0})
+            </label>
+            <button
+              className="btn btn-primary"
+              onClick={async () => {
+                try {
+                  const cleanPhone = smsPhoneOverride.trim();
+                  const cleanCand = smsTargetCand.trim();
+                  const res = await apiFetch<{ queued: number; candidateId?: string; phone?: string; providerMode?: string }>(
+                    '/api/notifications/send',
+                    {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        candidateId: smsBroadcastAll || (!cleanCand && cleanPhone) ? undefined : (cleanCand || undefined),
+                        phone: !smsBroadcastAll && cleanPhone ? cleanPhone : undefined,
+                        broadcastAll: smsBroadcastAll,
+                        title: smsTitle,
+                        message: smsMessage,
+                      }),
+                    },
+                    auth?.token,
+                  );
+                  showSuccess(
+                    'Custom SMS Dispatched',
+                    smsBroadcastAll
+                      ? `Broadcast queued for ${res.queued} candidates via RabbitMQ worker pool.`
+                      : `Queued SMS to ${res.phone ?? res.candidateId} (Provider: ${(res.providerMode ?? 'simulator').toUpperCase()}).`,
+                  );
+                  setTimeout(() => void onRefresh(), 900);
+                } catch (e) {
+                  showError('SMS Dispatch Failed', e);
+                }
+              }}
+            >
+              Send Custom SMS
+            </button>
+            <button className="btn" onClick={() => void onRefresh()}>
+              Refresh SMS Logs
+            </button>
+          </div>
+
+          {Array.isArray(smsLogs?.jobs) && smsLogs.jobs.length > 0 && (
+            <div className="table-wrap" style={{ maxHeight: 280, overflowY: 'auto' }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Candidate</th>
+                    <th>Phone</th>
+                    <th>Type</th>
+                    <th>SMS Status</th>
+                    <th>WA Fallback</th>
+                    <th>Message</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {smsLogs.jobs.slice(0, 25).map((j: Record<string, any>) => (
+                    <tr key={j.id}>
+                      <td><strong>{j.candidate_id}</strong></td>
+                      <td>{j.phone ?? '-'}</td>
+                      <td>{j.event_type}</td>
+                      <td><StatusBadge value={j.sms_status} /></td>
+                      <td>{j.whatsapp_status !== 'NONE' ? <StatusBadge value={j.whatsapp_status} /> : '-'}</td>
+                      <td style={{ maxWidth: 320, fontSize: '0.8rem' }}>{j.message}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
     </section>

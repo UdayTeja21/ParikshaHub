@@ -1,10 +1,19 @@
 import type { Pool } from 'pg';
-import { ensureOutboxTables } from '@parikshahub/shared';
+import { ensureOutboxTables, hashPassword, isProduction } from '@parikshahub/shared';
 
 const MIGRATION_001 = `
 CREATE TABLE IF NOT EXISTS _migrations (
   name TEXT PRIMARY KEY,
   applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  user_id TEXT PRIMARY KEY,
+  role TEXT NOT NULL,
+  name TEXT NOT NULL,
+  department_id TEXT,
+  password_hash TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS applications (
@@ -66,10 +75,64 @@ CREATE TABLE IF NOT EXISTS refund_ledger (
 );
 `;
 
+async function seedBootstrapUsers(pool: Pool): Promise<void> {
+  const adminPw = process.env.DEMO_ADMIN_PASSWORD ?? 'Admin@2026';
+  const reviewerPw = process.env.DEMO_REVIEWER_PASSWORD ?? 'Review@2026';
+  const deptPw = process.env.DEMO_DEPT_PASSWORD ?? 'Dept@2026';
+  const candPw = process.env.DEMO_CANDIDATE_PASSWORD ?? 'Cand@2026';
+
+  const adminHash = hashPassword(adminPw);
+  const reviewerHash = hashPassword(reviewerPw);
+  const deptHash = hashPassword(deptPw);
+  const candHash = hashPassword(candPw);
+
+  const bootstrapUsers: Array<[string, string, string, string | null, string]> = [
+    ['admin-1', 'admin', 'Controller of Examinations', null, adminHash],
+    ['seed-admin', 'admin', 'Bootstrap Seeder Admin', null, adminHash],
+    ['runner-admin', 'admin', 'Scenario Test Admin', null, adminHash],
+    ['reviewer-1', 'reviewer', 'Chief Subject Expert Reviewer', null, reviewerHash],
+    ['runner-reviewer', 'reviewer', 'Scenario Test Reviewer', null, reviewerHash],
+    ['DEPT-01', 'department', 'Saptagiri Department 1', 'DEPT-01', deptHash],
+  ];
+
+  for (let i = 1; i <= 10; i++) {
+    const cid = `CAND-${String(i).padStart(3, '0')}`;
+    const cname = i === 1 ? 'Aarav Sharma' : i === 2 ? 'Diya Nair' : `Candidate ${i}`;
+    bootstrapUsers.push([cid, 'candidate', cname, null, candHash]);
+  }
+
+  for (const [uid, role, name, deptId, hash] of bootstrapUsers) {
+    await pool.query(
+      `INSERT INTO users (user_id, role, name, department_id, password_hash)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (user_id) DO NOTHING`,
+      [uid, role, name, deptId, hash],
+    );
+  }
+}
+
 export async function runMigrations(pool: Pool): Promise<void> {
   await pool.query(MIGRATION_001);
   await ensureOutboxTables(pool);
   await pool.query(
     `INSERT INTO _migrations (name) VALUES ('001_initial_applications') ON CONFLICT (name) DO NOTHING`,
   );
+  await pool.query(
+    `INSERT INTO _migrations (name) VALUES ('002_users_auth') ON CONFLICT (name) DO NOTHING`,
+  );
+
+  const shouldSeedDemo = process.env.SEED_DEMO_USERS
+    ? process.env.SEED_DEMO_USERS === 'true'
+    : !isProduction();
+
+  if (shouldSeedDemo) {
+    await seedBootstrapUsers(pool);
+  } else if (process.env.ADMIN_BOOTSTRAP_PASSWORD) {
+    await pool.query(
+      `INSERT INTO users (user_id, role, name, department_id, password_hash)
+       VALUES ('admin-1', 'admin', 'Controller of Examinations', NULL, $1)
+       ON CONFLICT (user_id) DO NOTHING`,
+      [hashPassword(process.env.ADMIN_BOOTSTRAP_PASSWORD)],
+    );
+  }
 }

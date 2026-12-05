@@ -11,6 +11,12 @@ import {
   signDepartmentWebhook,
   verifyDepartmentWebhook,
   upcastScoringCompleted,
+  hashPassword,
+  verifyPassword,
+  issueToken,
+  verifyToken,
+  isSafeWebhookUrl,
+  requireSecret,
   type ApplicantForAllocation,
   type CentreShiftSlot,
   type QuestionKey,
@@ -206,5 +212,46 @@ describe('Property-Based & Random-Sequence Invariant Tests (Invariants 2, 3, 4, 
       },
     });
     expect(upcasted.scoringRunId).toBe('legacy-v1-1');
+  });
+
+  it('Password hashing, JWT strict validation, SSRF guards, and production secret checks enforce security', () => {
+    const hash = hashPassword('SuperStrong@2026');
+    expect(verifyPassword('SuperStrong@2026', hash)).toBe(true);
+    expect(verifyPassword('WrongPass', hash)).toBe(false);
+    expect(verifyPassword('SuperStrong@2026', 'malformed')).toBe(false);
+
+    const jwt = issueToken({ sub: 'CAND-999', role: 'candidate', name: 'Test User' }, 3600);
+    const verified = verifyToken(jwt);
+    expect(verified?.sub).toBe('CAND-999');
+    expect(verified?.role).toBe('candidate');
+    expect(verifyToken(`${jwt}tampered`)).toBeNull();
+
+    const expiredJwt = issueToken({ sub: 'CAND-999', role: 'candidate' }, -10);
+    expect(verifyToken(expiredJwt)).toBeNull();
+
+    // SSRF protections in production mode
+    const prevEnv = process.env.NODE_ENV;
+    const prevAllowInternal = process.env.ALLOW_INTERNAL_WEBHOOKS;
+    const prevSecret = process.env.JWT_SECRET;
+    try {
+      process.env.NODE_ENV = 'production';
+      process.env.ALLOW_INTERNAL_WEBHOOKS = 'false';
+
+      expect(isSafeWebhookUrl('http://169.254.169.254/latest/meta-data').ok).toBe(false);
+      expect(isSafeWebhookUrl('https://10.0.0.5/webhook').ok).toBe(false);
+      expect(isSafeWebhookUrl('https://127.0.0.1/webhook').ok).toBe(false);
+      expect(isSafeWebhookUrl('https://dept.gov.example/webhook').ok).toBe(true);
+
+      process.env.JWT_SECRET = 'pariksha-dev-jwt-secret-change-in-prod';
+      expect(() => requireSecret('JWT_SECRET', 'fallback')).toThrow();
+      process.env.JWT_SECRET = 'a-very-strong-production-secret-key-2026';
+      expect(requireSecret('JWT_SECRET', 'fallback')).toBe('a-very-strong-production-secret-key-2026');
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+      if (prevAllowInternal === undefined) delete process.env.ALLOW_INTERNAL_WEBHOOKS;
+      else process.env.ALLOW_INTERNAL_WEBHOOKS = prevAllowInternal;
+      if (prevSecret === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevSecret;
+    }
   });
 });

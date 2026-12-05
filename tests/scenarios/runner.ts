@@ -36,12 +36,27 @@ async function api<T = any>(path: string, opts: RequestInit = {}, token?: string
   return { status: res.status, data };
 }
 
-async function login(userId: string, role: string): Promise<string> {
-  const { data } = await api<{ token: string }>('/api/auth/login', {
+const ROLE_PASSWORDS: Record<string, string> = {
+  admin: process.env.DEMO_ADMIN_PASSWORD ?? 'Admin@2026',
+  reviewer: process.env.DEMO_REVIEWER_PASSWORD ?? 'Review@2026',
+  department: process.env.DEMO_DEPT_PASSWORD ?? 'Dept@2026',
+  candidate: process.env.DEMO_CANDIDATE_PASSWORD ?? 'Cand@2026',
+};
+
+async function login(userId: string, role: string, password = ROLE_PASSWORDS[role] ?? 'Cand@2026'): Promise<string> {
+  const { status, data } = await api<{ token: string; error?: string }>('/api/auth/login', {
     method: 'POST',
-    body: JSON.stringify({ userId, role }),
+    body: JSON.stringify({ userId, password, role }),
   });
-  return data.token;
+  if (status === 200 && data.token) return data.token;
+  if (role === 'candidate') {
+    const reg = await api<{ token: string }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ candidateId: userId, name: userId, password }),
+    });
+    if (reg.status === 201 && reg.data.token) return reg.data.token;
+  }
+  throw new Error(`Login failed for ${userId} (${role}): ${JSON.stringify(data)}`);
 }
 
 async function waitUntil(fn: () => Promise<boolean>, timeoutMs = 20000, label = 'condition'): Promise<void> {
@@ -131,8 +146,14 @@ async function runScenarios() {
       body: JSON.stringify({ status: 'SUCCESS' }),
     });
 
-    // Advance system clock 1 hour and send duplicate late callback
+    // Advance system clock 1 hour and verify unsigned callback is rejected (401), then valid duplicate callback is ignored
     await api('/api/system/clock', { method: 'POST', body: JSON.stringify({ advanceSeconds: 3600 }) }, adminToken);
+    const unsignedCb = await api<any>('/api/payments/gateway/callback', {
+      method: 'POST',
+      body: JSON.stringify({ merchantOrderId: paymentId, status: 'SUCCESS' }),
+    });
+    assert.equal(unsignedCb.status, 401);
+
     const sig = hmacSign(`${paymentId}:SUCCESS`, GW_SECRET);
     const lateCb = await api<any>('/api/payments/gateway/callback', {
       method: 'POST',
@@ -238,6 +259,10 @@ async function runScenarios() {
     const oldVerify = await api<any>(`/api/qr/verify?token=${encodeURIComponent(oldToken)}`);
     assert.equal(oldVerify.data.valid, false);
     assert.equal(oldVerify.data.status, 'INVALID');
+
+    // Unsigned candidateId + cardVersion query must be rejected publicly (401)
+    const unsignedQr = await api<any>(`/api/qr/verify?candidateId=${encodeURIComponent(candA)}&cardVersion=1`);
+    assert.equal(unsignedQr.status, 401);
   });
 
   // Scenario 3: Centre cancellation -> minimal reallocation

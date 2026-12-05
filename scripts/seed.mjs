@@ -1,5 +1,7 @@
 const BASE = process.env.GATEWAY_URL ?? 'http://localhost:8080';
 
+const ADMIN_PASSWORD = process.env.DEMO_ADMIN_PASSWORD ?? 'Admin@2026';
+
 async function waitForHealth(url) {
   for (let i = 0; i < 60; i++) {
     try {
@@ -9,7 +11,7 @@ async function waitForHealth(url) {
         fetch(`${url}/api/auth/login`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ userId: 'health-check', role: 'admin' }),
+          body: JSON.stringify({ userId: 'seed-admin', password: ADMIN_PASSWORD, role: 'admin' }),
         }),
       ]);
       if (r1.ok && r2.ok && r3.ok) return;
@@ -26,7 +28,7 @@ async function seed() {
   const { token } = await fetch(`${BASE}/api/auth/login`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ userId: 'seed-admin', role: 'admin' }),
+    body: JSON.stringify({ userId: 'seed-admin', password: ADMIN_PASSWORD, role: 'admin' }),
   }).then((r) => r.json());
 
   const headers = { 'content-type': 'application/json', authorization: `Bearer ${token}` };

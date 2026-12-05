@@ -6,15 +6,15 @@ An event-driven, fault-tolerant exam lifecycle platform built with **Node.js, Ex
 
 ## Architecture Overview
 
-- **5 Isolated Domain Services** (separate PostgreSQL databases, zero cross-DB reads, Transactional Outbox):
-  - `application-service` (`:3001`) — Registration, photo uploads, idempotent ₹500 fee & ₹100 objection payments, single-refund ledger
-  - `allocation-service` (`:3002`) — 450 centres across 30 districts (3 shifts), deterministic seat allocation, centre cancellations, priority admit cards
-  - `scoring-service` (`:3003`) — Resumable chunked OMR scan batches, offline attendance reconciliation, review queue, versioned answer keys, scoring & normalisation
-  - `results-service` (`:3004`) — Redis-cached CQRS read models, clock-gated publication, numbered revisions & marks diffs, event-sourced merit rebuild, HMAC-signed department webhooks
-  - `notification-service` (`:3005`) — Channel-deduplicated notification ledger & delivery stats
-- **5 Independent Worker Pools**: `allocation-worker`, `admit-card-worker` (priority 1–10 queue, generates A4 PDFs with scannable ISO-18004 QR codes stored in MinIO), `scan-ingestion-worker`, `scoring-worker`, `notification-worker` (100/s Redis SMS rate limiter + silent-drop WhatsApp fallback)
-- **Fault-Injectable Simulators** (`:3010`): Payment Gateway, SMS Vendor, WhatsApp Vendor, Department Webhook Receivers (`DEPT-01`..`DEPT-40`)
-- **Responsive React + Vite UI & Nginx Gateway** (`:8080`): Mobile-first portal with Candidate Portal, Controller/Admin Console (interactive OMR bubble grid & Answer Key Builder), OMR & Objection Reviewer Panel, Live Camera/Image QR Verifier, and Simulator Fault Lab.
+- **5 Isolated Domain Services** (separate PostgreSQL databases, zero cross-DB reads, Transactional Outbox with RabbitMQ Publisher Confirms, `/ready` & Prometheus `/metrics` endpoints):
+  - `application-service` (`:3001`) — Scrypt-hashed credentialed auth & candidate registration (`/api/auth/register`, `/api/auth/login`), magic-byte-validated photo uploads, idempotent ₹500 fee & ₹100 objection payments with mandatory HMAC callback verification, single-refund ledger
+  - `allocation-service` (`:3002`) — 450 centres across 30 districts (3 shifts), deterministic seat allocation, centre cancellations, keyset-chunked priority admit card generation
+  - `scoring-service` (`:3003`) — Resumable chunked OMR scan batches, offline attendance reconciliation, review queue, versioned answer keys, keyset-paginated scoring & chunked normalisation
+  - `results-service` (`:3004`) — Redis-cached CQRS read models + read-replica pool support, clock-gated publication, numbered revisions & marks diffs, event-sourced merit rebuild, `FOR UPDATE SKIP LOCKED` HMAC-signed department webhooks, live microservice `/api/system/telemetry`, cryptographic-only `/api/qr/verify`
+  - `notification-service` (`:3005`) — Contact sync, targeted/broadcast SMS outbox dispatch (`POST /api/notifications/send`, `POST /api/notifications/:candidateId/test-sms`), recent SMS logs, and channel-deduplicated notification ledger
+- **5 Independent Worker Pools**: `allocation-worker` (chunked `UNNEST` batch writes), `admit-card-worker` (priority 1–10 queue, generates A4 PDFs with scannable ISO-18004 QR codes embedding signed HMAC tokens stored in MinIO), `scan-ingestion-worker`, `scoring-worker`, `notification-worker` (pluggable `SMS_PROVIDER_MODE=simulator|twilio|webhook`, 100/s Redis SMS rate limiter + `FOR UPDATE SKIP LOCKED` silent-drop WhatsApp fallback) with **RabbitMQ `ConfirmChannel` + Durable DLX TTL Retry Queues**
+- **Hardened Nginx Gateway & Production Overlay**: Rate-limited `/api/auth` & `/api/`, gzip, security headers (`X-Content-Type-Options`, `X-Frame-Options`), plus [`docker-compose.prod.yml`](docker-compose.prod.yml) & [`infra/nginx/nginx.prod.conf`](infra/nginx/nginx.prod.conf) (TLS 1.3, disabled `/sim/` & clock override, fail-fast secret checks)
+- **Responsive React + Vite UI** (`:8080`): Credentialed Sign-In/Registration modal + Quick Switcher, guided Candidate Portal, Controller/Admin Console with Live Telemetry & dynamic OMR Hub/Answer Key Builder, OMR & Objection Reviewer Panel, Live Camera/Image Cryptographic QR Verifier, and Simulator Fault Lab.
 
 ---
 
@@ -60,15 +60,26 @@ docker compose down -v
 
 ## Demo Logins (UI & API)
 
-Select any role directly from the **Active Account** dropdown in the header (switching tabs also syncs the demo role automatically), or call `POST /api/auth/login`:
+Use the **Sign In** button or **Quick Switch** dropdown in the header (switching roles also authenticates cleanly via `POST /api/auth/login`), or register a new candidate via **Create Account & Submit Application** (`POST /api/auth/register`):
 
-| Role | User ID | Purpose |
-|---|---|---|
-| `candidate` | `CAND-001`..`CAND-010` | Apply/register, pay fee, download E-Admit Card PDF, update photo, file objections, view result |
-| `candidate` | `CAND-002` | Accessibility candidate (requires ground-floor seat & scribe) |
-| `admin` | `admin-1` | Controller of Examinations (clock control, allocation, cancel centres, OMR hub, answer keys, publish, rebuild merit) |
-| `reviewer` | `reviewer-1` | Subject expert / OMR reviewer (resolve `NEEDS_REVIEW` sheets & uphold/reject objections) |
-| `department` | `DEPT-01` | Recruiting department read-only view |
+| Role | User ID | Demo Password | Purpose |
+|---|---|---|---|
+| `candidate` | `CAND-001`..`CAND-010` | `Cand@2026` | Apply/register, pay fee, download E-Admit Card PDF, update photo, file objections, view result |
+| `candidate` | `CAND-002` | `Cand@2026` | Accessibility candidate (requires ground-floor seat & scribe) |
+| `admin` | `admin-1` | `Admin@2026` | Controller of Examinations (live telemetry, clock control, allocation, cancel centres, OMR hub, answer keys, publish, rebuild merit) |
+| `reviewer` | `reviewer-1` | `Review@2026` | Subject expert / OMR reviewer (resolve `NEEDS_REVIEW` sheets & uphold/reject objections) |
+| `department` | `DEPT-01` | `Dept@2026` | Recruiting department read-only view |
+
+### Production Deployment Mode
+
+Before deploying to production, override `.env` secrets (`JWT_SECRET`, `QR_HMAC_SECRET`, `DEPT_WEBHOOK_SECRET`, `GATEWAY_WEBHOOK_SECRET`, `POSTGRES_PASSWORD`) and launch with the hardened overlay:
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build -d
+```
+In `NODE_ENV=production`:
+- Services fail startup immediately if default dev secrets are present.
+- `SEED_DEMO_USERS=false`, `ENABLE_CLOCK_OVERRIDE=false`, and `ALLOW_INTERNAL_WEBHOOKS=false` (blocking SSRF to internal/metadata IPs).
+- `/sim/` and `/metrics` public ingress are blocked at Nginx; TLS 1.2/1.3 and strict rate limits are enforced via `infra/nginx/nginx.prod.conf`.
 
 ---
 

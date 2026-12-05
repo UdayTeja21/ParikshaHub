@@ -1,8 +1,9 @@
-import { Pool } from 'pg';
 import { Redis } from 'ioredis';
 import { deflateSync } from 'node:zlib';
 import QRCode from 'qrcode';
 import {
+  assertProductionConfig,
+  createDbPool,
   Logger,
   SystemClock,
   connectBroker,
@@ -11,21 +12,19 @@ import {
   insertOutboxEvent,
   claimEventIdempotent,
   ObjectStore,
+  registerGracefulShutdown,
+  requireSecret,
   signQrToken,
   sha256Hex,
   QUEUES,
 } from '@parikshahub/shared';
 
-const logger = new Logger('admit-card-worker');
-const QR_SECRET = process.env.QR_HMAC_SECRET ?? 'pariksha-qr-hmac-secret-change-in-prod';
+assertProductionConfig();
 
-const pool = new Pool({
-  host: process.env.POSTGRES_HOST ?? 'localhost',
-  port: Number(process.env.POSTGRES_PORT ?? 5432),
-  user: process.env.POSTGRES_USER ?? 'pariksha',
-  password: process.env.POSTGRES_PASSWORD ?? 'pariksha_secret',
-  database: process.env.POSTGRES_DB ?? 'pariksha_allocation',
-});
+const logger = new Logger('admit-card-worker');
+const QR_SECRET = requireSecret('QR_HMAC_SECRET', 'pariksha-qr-hmac-secret-change-in-prod');
+
+const pool = createDbPool('pariksha_allocation');
 
 const redis = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379');
 const clock = new SystemClock(redis);
@@ -209,6 +208,7 @@ function buildAdmitCardPdf(card: {
     `Centre: ${card.centreId} (${card.districtId})`,
     `Shift: ${card.shiftId} | Seat: #${card.seatNumber}`,
     `Ver: v${card.cardVersion}`,
+    `Token: ${card.qrToken}`,
   ].join('\n');
 
   const qrImg = buildQrXObjectStream(qrPayloadText);
@@ -437,7 +437,7 @@ async function processAdmitCardJob(payload: AdmitCardJobPayload, eventId: string
 async function main(): Promise<void> {
   await s3.ensureBucket();
   const broker = await connectBroker();
-  startOutboxRelay(pool, broker.channel);
+  const relay = startOutboxRelay(pool, broker.channel);
   const prefetch = Number(process.env.WORKER_PREFETCH ?? 5);
 
   await consumeQueue<AdmitCardJobPayload>(
@@ -449,6 +449,13 @@ async function main(): Promise<void> {
     { prefetch },
   );
   logger.info(`admit-card-worker started (prefetch=${prefetch})`);
+
+  registerGracefulShutdown(logger, async () => {
+    relay.stop();
+    await broker.connection.close().catch(() => {});
+    await pool.end();
+    redis.disconnect();
+  });
 }
 
 main().catch((err) => {

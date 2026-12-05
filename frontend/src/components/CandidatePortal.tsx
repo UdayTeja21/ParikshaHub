@@ -38,6 +38,7 @@ export function CandidatePortal({
 }: CandidatePortalProps) {
   const [newCandId, setNewCandId] = useState('CAND-101');
   const [newCandName, setNewCandName] = useState('Rohan Verma');
+  const [newCandPassword, setNewCandPassword] = useState('Cand@2026');
   const [newCandDob, setNewCandDob] = useState('1999-03-15');
   const [newCandPref1, setNewCandPref1] = useState('DIST-01');
   const [newCandPref2, setNewCandPref2] = useState('DIST-02');
@@ -46,6 +47,8 @@ export function CandidatePortal({
   const [newCandScribe, setNewCandScribe] = useState(false);
   const [newCandWaived, setNewCandWaived] = useState(false);
   const [selectedPhotoBase64, setSelectedPhotoBase64] = useState<string | undefined>(undefined);
+  const [selectedPhotoName, setSelectedPhotoName] = useState<string | null>(null);
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
 
   const [objShift, setObjShift] = useState('SHIFT-1');
   const [objQ, setObjQ] = useState(1);
@@ -60,19 +63,91 @@ export function CandidatePortal({
   const cardReady = latestCard?.status === 'VALID';
   const resultPublished = Boolean(latestResult);
 
-  function handlePhotoFileChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) {
-      setSelectedPhotoBase64(undefined);
+  async function readAndOptimizeImage(file: File): Promise<string> {
+    const rawDataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ''));
+      reader.onerror = () => reject(new Error('Failed to read image file'));
+      reader.readAsDataURL(file);
+    });
+
+    // Resize oversized photos client-side while preserving small PNG/JPEG/SVG files verbatim
+    if (file.size <= 1.5 * 1024 * 1024 || file.type === 'image/svg+xml') {
+      return rawDataUrl.includes(',') ? rawDataUrl.split(',')[1] : rawDataUrl;
+    }
+
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Unsupported image format'));
+      el.src = rawDataUrl;
+    });
+
+    const maxDim = 900;
+    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.width * scale));
+    canvas.height = Math.max(1, Math.round(img.height * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return rawDataUrl.includes(',') ? rawDataUrl.split(',')[1] : rawDataUrl;
+    }
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const compressedUrl = canvas.toDataURL('image/jpeg', 0.88);
+    return compressedUrl.split(',')[1];
+  }
+
+  async function uploadPhotoToServer(photoBase64?: string, fileLabel?: string) {
+    if (!auth?.token) {
+      showError('Sign In Required', 'Sign in as the candidate (or Admin) before uploading a photo.');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result ?? '');
-      const b64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+    setUploadingPhoto(true);
+    try {
+      const upd = await apiFetch<{ photo_version?: number; photo_object_key?: string }>(
+        `/api/applications/${candId}/photo`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(photoBase64 ? { photoBase64 } : {}),
+        },
+        auth.token,
+      );
+      await onRefresh(candId, auth.token);
+      setTimeout(() => void onRefresh(candId, auth.token), 900);
+      showSuccess(
+        'Photo Uploaded Successfully',
+        `${fileLabel ? `"${fileLabel}"` : 'New photo'} uploaded and saved for ${candId} (Photo v${upd.photo_version ?? 'next'}).`,
+        cardReady
+          ? 'Old admit card QR is now marked INVALID and priority-10 admit card PDF reissue has been queued.'
+          : 'Your uploaded photo is now active in your candidate profile.',
+      );
+    } catch (e) {
+      showError('Photo Upload Failed', e);
+    } finally {
+      setUploadingPhoto(false);
+    }
+  }
+
+  async function handlePhotoFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const b64 = await readAndOptimizeImage(file);
       setSelectedPhotoBase64(b64);
-    };
-    reader.readAsDataURL(file);
+      setSelectedPhotoName(file.name);
+
+      if (appSubmitted && auth?.token) {
+        await uploadPhotoToServer(b64, file.name);
+      } else {
+        showSuccess(
+          'Photo Attached for Registration',
+          `Selected "${file.name}". It will be uploaded automatically when you submit the registration form below.`,
+        );
+      }
+    } catch (err) {
+      showError('Invalid Image File', err);
+    }
   }
 
   async function downloadAdmitPdf() {
@@ -128,6 +203,38 @@ export function CandidatePortal({
         </div>
       </div>
 
+      {/* Guided Next-Step Guidance Banner */}
+      <div
+        style={{
+          padding: '10px 14px',
+          borderRadius: 10,
+          background: 'var(--surface)',
+          border: '1px solid var(--border)',
+          fontSize: '0.86rem',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 8,
+        }}
+      >
+        <span>
+          <strong>Next Recommended Step: </strong>
+          {!appSubmitted
+            ? 'Fill the "Register New Candidate Application" form below (with your password & photo) or load an existing Candidate ID.'
+            : !feeSettled
+              ? 'Click "Pay ₹500 Exam Fee" below to settle fees and unlock centre allocation.'
+              : !cardReady
+                ? 'Run Allocation & Admit Card Generation in Tab 2 (Controller / Admin), then refresh here to download your PDF.'
+                : !resultPublished
+                  ? 'Download your QR-signed E-Admit Card PDF! Next: Admin ingests OMR scans & publishes results.'
+                  : 'Your scorecard is published! Check Marks Diff explanation or file an objection if needed.'}
+        </span>
+        <button className="btn" style={{ minHeight: 30, padding: '2px 10px', fontSize: '0.78rem' }} onClick={() => void onRefresh()}>
+          Refresh Status
+        </button>
+      </div>
+
       {/* Candidate Workspace Card */}
       <div className="card">
         <div className="card-title">
@@ -158,7 +265,16 @@ export function CandidatePortal({
           </div>
           <div className="field">
             <label>Upload New Photo (PNG/JPG)</label>
-            <input type="file" accept="image/*" onChange={handlePhotoFileChange} />
+            <input type="file" accept="image/*" disabled={uploadingPhoto} onChange={(e) => void handlePhotoFileChange(e)} />
+            {(uploadingPhoto || selectedPhotoName) && (
+              <div style={{ fontSize: '0.75rem', marginTop: 4, color: uploadingPhoto ? 'var(--primary)' : 'var(--success, #15803d)' }}>
+                {uploadingPhoto
+                  ? 'Uploading photo to S3...'
+                  : appSubmitted
+                    ? `Uploaded: ${selectedPhotoName}`
+                    : `Attached for registration: ${selectedPhotoName}`}
+              </div>
+            )}
           </div>
         </div>
 
@@ -207,28 +323,10 @@ export function CandidatePortal({
           </button>
           <button
             className="btn"
-            onClick={async () => {
-              try {
-                const upd = await apiFetch<{ photo_version?: number }>(
-                  `/api/applications/${candId}/photo`,
-                  {
-                    method: 'PATCH',
-                    body: JSON.stringify(selectedPhotoBase64 ? { photoBase64: selectedPhotoBase64 } : {}),
-                  },
-                  auth?.token,
-                );
-                await onRefresh();
-                setTimeout(() => void onRefresh(), 800);
-                showSuccess(
-                  'Photo Updated & Urgent Reissue Queued',
-                  `Photo updated to v${upd.photo_version ?? 'next'} for ${candId}. Old admit card QR is now INVALID and priority-10 PDF generation is queued.`,
-                );
-              } catch (e) {
-                showError('Photo Update Failed', e);
-              }
-            }}
+            disabled={uploadingPhoto}
+            onClick={() => void uploadPhotoToServer(selectedPhotoBase64, selectedPhotoName ?? undefined)}
           >
-            Update Photo (Urgent Reissue)
+            {uploadingPhoto ? 'Uploading Photo...' : 'Update Photo (Urgent Reissue)'}
           </button>
           <button className="btn btn-success" onClick={() => void downloadAdmitPdf()}>
             Download Admit Card PDF
@@ -335,15 +433,49 @@ export function CandidatePortal({
           </div>
         )}
 
-        {/* Notifications Ledger */}
-        {notifs.length > 0 && (
-          <div style={{ marginTop: 14 }}>
-            <strong style={{ fontSize: '0.84rem' }}>Notification Delivery Ledger:</strong>
+        {/* SMS & WhatsApp Notifications Ledger */}
+        <div style={{ marginTop: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <strong style={{ fontSize: '0.84rem' }}>
+              SMS &amp; WhatsApp Alert Inbox {candApp?.phone ? `(Phone: ${candApp.phone})` : ''}:
+            </strong>
+            {appSubmitted && (
+              <button
+                className="btn"
+                style={{ minHeight: 28, padding: '2px 10px', fontSize: '0.78rem' }}
+                onClick={async () => {
+                  try {
+                    await apiFetch(
+                      `/api/notifications/${candId}/test-sms`,
+                      {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          phone: candApp?.phone,
+                          message: `ParikshaHub Reminder for ${candId}: Fee=${candApp?.fee_status}, Card=${latestCard?.status ?? 'PENDING'}.`,
+                        }),
+                      },
+                      auth?.token,
+                    );
+                    showSuccess(
+                      'SMS Dispatched',
+                      `Queued live SMS notification to ${candApp?.phone ?? candId}. Checking delivery receipt...`,
+                    );
+                    setTimeout(() => void onRefresh(candId, auth?.token), 900);
+                  } catch (e) {
+                    showError('SMS Dispatch Failed', e);
+                  }
+                }}
+              >
+                Send Test SMS Alert
+              </button>
+            )}
+          </div>
+          {notifs.length > 0 ? (
             <div className="stack" style={{ marginTop: 6, gap: 6 }}>
               {notifs.map((n, idx) => (
                 <div key={idx} className="list-item" style={{ padding: '8px 12px' }}>
                   <span style={{ fontSize: '0.84rem' }}>
-                    <strong>{n.event_type}</strong> (Rev {n.revision}): {n.message}
+                    <strong>{n.event_type}</strong> {n.phone ? `[${n.phone}]` : ''}: {n.message}
                   </span>
                   <div className="btn-row">
                     <StatusBadge value={n.channel} />
@@ -352,8 +484,12 @@ export function CandidatePortal({
                 </div>
               ))}
             </div>
-          </div>
-        )}
+          ) : (
+            <div style={{ fontSize: '0.8rem', color: 'var(--muted)', marginTop: 6 }}>
+              No SMS/WhatsApp alerts sent yet. Click &ldquo;Send Test SMS Alert&rdquo; or generate an Admit Card.
+            </div>
+          )}
+        </div>
 
         {Array.isArray(latestResult?.marks_diff) && latestResult.marks_diff.length > 0 && (
           <div style={{ marginTop: 14, padding: 12, borderRadius: 10, background: 'var(--primary-soft)', border: '1px solid #bfdbfe' }}>
@@ -382,6 +518,10 @@ export function CandidatePortal({
             <div className="field">
               <label>Full Name</label>
               <input value={newCandName} onChange={(e) => setNewCandName(e.target.value)} />
+            </div>
+            <div className="field">
+              <label>Account Password (min 6 chars)</label>
+              <input type="password" value={newCandPassword} onChange={(e) => setNewCandPassword(e.target.value)} />
             </div>
             <div className="field">
               <label>Date of Birth</label>
@@ -423,11 +563,28 @@ export function CandidatePortal({
               onClick={async () => {
                 try {
                   const targetId = newCandId.trim();
-                  const tokRes = (await fetch('/api/auth/login', {
+                  let token = '';
+                  const regResp = await fetch('/api/auth/register', {
                     method: 'POST',
                     headers: { 'content-type': 'application/json' },
-                    body: JSON.stringify({ userId: targetId, role: 'candidate' }),
-                  }).then((r) => r.json())) as { token: string };
+                    body: JSON.stringify({
+                      candidateId: targetId,
+                      name: newCandName,
+                      password: newCandPassword,
+                    }),
+                  });
+                  if (regResp.ok) {
+                    token = ((await regResp.json()) as { token: string }).token;
+                  } else if (regResp.status === 409) {
+                    const loginJson = await apiFetch<{ token: string }>('/api/auth/login', {
+                      method: 'POST',
+                      body: JSON.stringify({ userId: targetId, password: newCandPassword, role: 'candidate' }),
+                    });
+                    token = loginJson.token;
+                  } else {
+                    throw new Error(await regResp.text());
+                  }
+
                   const created = await apiFetch<{ id: string }>(
                     '/api/applications',
                     {
@@ -445,13 +602,13 @@ export function CandidatePortal({
                         photoBase64: selectedPhotoBase64,
                       }),
                     },
-                    tokRes.token,
+                    token,
                   );
                   setCandId(targetId);
-                  await onRegistered(targetId, tokRes.token);
+                  await onRegistered(targetId, token);
                   showSuccess(
-                    'Application Submitted Successfully',
-                    `Application ${created.id} registered for ${newCandName}.`,
+                    'Account & Application Registered',
+                    `Account and application ${created.id} registered for ${newCandName}.`,
                     newCandWaived ? 'Fee Status: WAIVED (Ready for Allocation)' : 'Next Step: Click "Pay ₹500 Exam Fee" above.',
                   );
                 } catch (e) {
@@ -459,7 +616,7 @@ export function CandidatePortal({
                 }
               }}
             >
-              Submit Application
+              Create Account & Submit Application
             </button>
           </div>
         </div>

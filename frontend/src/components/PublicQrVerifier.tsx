@@ -42,24 +42,26 @@ export function PublicQrVerifier({ initialToken = '' }: PublicQrVerifierProps) {
   async function verifyDecodedPayload(raw: string) {
     setDecodedQrText(raw);
     const trimmed = raw.trim();
-    // Case 1: Human-readable PDF QR text containing ID: ... and Ver: v...
-    const idMatch = trimmed.match(/ID:\s*([A-Za-z0-9_-]+)/);
-    const verMatch = trimmed.match(/Ver:\s*v(\d+)/i);
-    if (idMatch && verMatch) {
-      const res = await fetch(
-        `/api/qr/verify?candidateId=${encodeURIComponent(idMatch[1])}&cardVersion=${encodeURIComponent(verMatch[1])}`,
-      ).then((r) => r.json());
+
+    // Case 1: Human-readable PDF QR text containing embedded cryptographic Token: <payload>.<hmac>
+    const tokenMatch = trimmed.match(/Token:\s*([A-Za-z0-9_-]+\.[0-9a-f]+)/i);
+    if (tokenMatch) {
+      const tok = tokenMatch[1];
+      setQrInput(tok);
+      const res = await fetch(`/api/qr/verify?token=${encodeURIComponent(tok)}`).then((r) => r.json());
       setQrResult(res as Record<string, any>);
       return;
     }
-    // Case 2: Signed QR token (<payload>.<hmac>)
+
+    // Case 2: Raw signed QR token (<payload>.<hmac>)
     if (trimmed.includes('.')) {
       setQrInput(trimmed);
       const res = await fetch(`/api/qr/verify?token=${encodeURIComponent(trimmed)}`).then((r) => r.json());
       setQrResult(res as Record<string, any>);
       return;
     }
-    // Case 3: Plain Candidate ID -> check selection
+
+    // Case 3: Plain Candidate ID -> check selection status
     const selRes = await fetch(`/api/selections/verify/${encodeURIComponent(trimmed)}`).then((r) => r.json());
     setQrResult(selRes as Record<string, any>);
   }

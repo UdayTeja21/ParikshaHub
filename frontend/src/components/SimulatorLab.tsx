@@ -249,6 +249,37 @@ export function SimulatorLab({
         )}
       </div>
 
+      {/* Live SMS Vendor Messages Table */}
+      {Array.isArray(smsStats.messages) && smsStats.messages.length > 0 && (
+        <div className="card">
+          <h3 className="card-title">Live SMS Vendor Log ({smsStats.messages.length} latest)</h3>
+          <div className="table-wrap" style={{ maxHeight: 260, overflowY: 'auto' }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Vendor ID</th>
+                  <th>Candidate</th>
+                  <th>Phone</th>
+                  <th>Vendor Status</th>
+                  <th>Message</th>
+                </tr>
+              </thead>
+              <tbody>
+                {smsStats.messages.slice(0, 20).map((m: Record<string, any>) => (
+                  <tr key={m.vendorMsgId}>
+                    <td><code>{m.vendorMsgId}</code></td>
+                    <td>{m.candidateId}</td>
+                    <td>{m.phone ?? '-'}</td>
+                    <td><StatusBadge value={m.status} /></td>
+                    <td style={{ fontSize: '0.8rem' }}>{m.message}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {/* Live Simulated Payment Orders Table */}
       {orders.length > 0 && (
         <div className="card">

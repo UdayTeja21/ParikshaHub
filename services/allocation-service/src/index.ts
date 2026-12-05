@@ -1,11 +1,14 @@
 import express from 'express';
 import cors from 'cors';
-import { Pool } from 'pg';
 import { Redis } from 'ioredis';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  assertProductionConfig,
   correlationMiddleware,
+  createDbPool,
+  createSafeErrorHandler,
+  getCorsOptions,
   Logger,
   requireAuth,
   assertCandidateAccess,
@@ -14,8 +17,12 @@ import {
   consumeQueue,
   startOutboxRelay,
   insertOutboxEvent,
+  insertOutboxEventsBatch,
   claimEventIdempotent,
   ObjectStore,
+  registerGracefulShutdown,
+  registerObservabilityRoutes,
+  securityHeadersMiddleware,
   EXCHANGE_EVENTS,
   EXCHANGE_DLX,
   type ApplicationSubmittedPayload,
@@ -24,25 +31,30 @@ import {
 } from '@parikshahub/shared';
 import { runMigrations } from './db/migrate.js';
 
+assertProductionConfig();
+
 const logger = new Logger('allocation-service');
 const PORT = Number(process.env.PORT ?? 3002);
 
-const pool = new Pool({
-  host: process.env.POSTGRES_HOST ?? 'localhost',
-  port: Number(process.env.POSTGRES_PORT ?? 5432),
-  user: process.env.POSTGRES_USER ?? 'pariksha',
-  password: process.env.POSTGRES_PASSWORD ?? 'pariksha_secret',
-  database: process.env.POSTGRES_DB ?? 'pariksha_allocation',
-});
-
+const pool = createDbPool('pariksha_allocation');
 const redis = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379');
 const clock = new SystemClock(redis);
 const s3 = new ObjectStore();
 
+let brokerHealthy = false;
+
 const app = express();
-app.use(cors());
+app.use(securityHeadersMiddleware);
+app.use(cors(getCorsOptions()));
 app.use(express.json({ limit: '5mb' }));
 app.use(correlationMiddleware);
+
+registerObservabilityRoutes(app, {
+  serviceName: 'allocation-service',
+  pool,
+  redis,
+  brokerHealthy: () => brokerHealthy,
+});
 
 app.get('/health', async (_req, res) => {
   try {
@@ -242,63 +254,122 @@ app.get('/api/allocations/:candidateId', requireAuth('candidate', 'admin', 'revi
   res.json(rows[0]);
 });
 
-// Scenario 4: Trigger bulk admit card generation
+// Scenario 4: Trigger bulk admit card generation in keyset-paginated 1,000-row batches
 app.post('/api/admit-cards/generate-bulk', requireAuth('admin', 'service'), async (_req, res) => {
   const nowIso = await clock.nowIso();
   const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const { rows: allocs } = await client.query(
-      `SELECT a.*, c.name, c.dob, c.photo_object_key
-       FROM allocations a
-       JOIN candidate_snapshots c ON a.candidate_id = c.candidate_id
-       ORDER BY a.roll_number ASC`,
-    );
+  const CHUNK = 1000;
+  let queued = 0;
+  let totalAllocations = 0;
+  let lastRoll = '';
 
-    let queued = 0;
-    for (const a of allocs) {
-      const existing = await client.query(
-        `SELECT card_version, status FROM admit_cards WHERE candidate_id = $1 ORDER BY card_version DESC LIMIT 1`,
-        [a.candidate_id],
+  try {
+    const cntRes = await client.query<{ cnt: number }>('SELECT COUNT(*)::int AS cnt FROM allocations');
+    totalAllocations = Number(cntRes.rows[0]?.cnt ?? 0);
+
+    while (true) {
+      await client.query('BEGIN');
+      const { rows: allocs } = await client.query<{
+        candidate_id: string;
+        roll_number: string;
+        centre_id: string;
+        centre_name: string;
+        district_id: string;
+        shift_id: string;
+        seat_number: number;
+        ground_floor: boolean;
+        scribe_assigned: boolean;
+        name: string;
+        dob: string;
+        photo_object_key: string;
+        latest_version: number | null;
+        latest_status: string | null;
+      }>(
+        `SELECT a.candidate_id, a.roll_number, a.centre_id, a.centre_name, a.district_id, a.shift_id,
+                a.seat_number, a.ground_floor, a.scribe_assigned, c.name, c.dob, c.photo_object_key,
+                ac.card_version AS latest_version, ac.status AS latest_status
+         FROM allocations a
+         JOIN candidate_snapshots c ON a.candidate_id = c.candidate_id
+         LEFT JOIN LATERAL (
+           SELECT card_version, status
+           FROM admit_cards
+           WHERE candidate_id = a.candidate_id
+           ORDER BY card_version DESC
+           LIMIT 1
+         ) ac ON TRUE
+         WHERE a.roll_number > $1
+         ORDER BY a.roll_number ASC
+         LIMIT $2`,
+        [lastRoll, CHUNK],
       );
-      if (existing.rowCount && existing.rows[0].status === 'VALID') {
-        continue;
+
+      if (allocs.length === 0) {
+        await client.query('COMMIT');
+        break;
       }
-      const nextVersion = existing.rowCount ? Number(existing.rows[0].card_version) + 1 : 1;
-      await client.query(
-        `INSERT INTO admit_cards (candidate_id, card_version, roll_number, centre_id, centre_name, shift_id, photo_object_key, status)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,'QUEUED')
-         ON CONFLICT (candidate_id, card_version) DO NOTHING`,
-        [a.candidate_id, nextVersion, a.roll_number, a.centre_id, a.centre_name, a.shift_id, a.photo_object_key],
-      );
-      await insertOutboxEvent(client, {
-        routingKey: 'admit_card.generate.bulk',
-        eventType: 'admit_card.generate.requested',
-        version: 1,
-        producer: 'allocation-service',
-        priority: 1,
-        occurredAt: nowIso,
-        payload: {
-          candidateId: a.candidate_id,
-          candidateName: a.name,
-          dob: a.dob,
-          rollNumber: a.roll_number,
-          cardVersion: nextVersion,
-          centreId: a.centre_id,
-          centreName: a.centre_name,
-          districtId: a.district_id,
-          shiftId: a.shift_id,
-          seatNumber: a.seat_number,
-          groundFloor: a.ground_floor,
-          scribeAssigned: a.scribe_assigned,
-          photoObjectKey: a.photo_object_key,
-          urgent: false,
-        },
-      });
-      queued += 1;
+      lastRoll = allocs[allocs.length - 1].roll_number;
+
+      const toQueue = allocs
+        .filter((a) => a.latest_status !== 'VALID')
+        .map((a) => ({
+          ...a,
+          nextVersion: a.latest_version !== null ? Number(a.latest_version) + 1 : 1,
+        }));
+
+      if (toQueue.length > 0) {
+        await client.query(
+          `INSERT INTO admit_cards (candidate_id, card_version, roll_number, centre_id, centre_name, shift_id, photo_object_key, status)
+           SELECT u.candidate_id, u.card_version, u.roll_number, u.centre_id, u.centre_name, u.shift_id, u.photo_object_key, 'QUEUED'
+           FROM UNNEST(
+             $1::text[], $2::int[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[]
+           ) AS u(candidate_id, card_version, roll_number, centre_id, centre_name, shift_id, photo_object_key)
+           ON CONFLICT (candidate_id, card_version) DO NOTHING`,
+          [
+            toQueue.map((x) => x.candidate_id),
+            toQueue.map((x) => x.nextVersion),
+            toQueue.map((x) => x.roll_number),
+            toQueue.map((x) => x.centre_id),
+            toQueue.map((x) => x.centre_name),
+            toQueue.map((x) => x.shift_id),
+            toQueue.map((x) => x.photo_object_key),
+          ],
+        );
+
+        await insertOutboxEventsBatch(
+          client,
+          toQueue.map((a) => ({
+            routingKey: 'admit_card.generate.bulk',
+            eventType: 'admit_card.generate.requested',
+            version: 1,
+            producer: 'allocation-service',
+            priority: 1,
+            occurredAt: nowIso,
+            payload: {
+              candidateId: a.candidate_id,
+              candidateName: a.name,
+              dob: a.dob,
+              rollNumber: a.roll_number,
+              cardVersion: a.nextVersion,
+              centreId: a.centre_id,
+              centreName: a.centre_name,
+              districtId: a.district_id,
+              shiftId: a.shift_id,
+              seatNumber: a.seat_number,
+              groundFloor: a.ground_floor,
+              scribeAssigned: a.scribe_assigned,
+              photoObjectKey: a.photo_object_key,
+              urgent: false,
+            },
+          })),
+        );
+        queued += toQueue.length;
+      }
+
+      await client.query('COMMIT');
+      if (allocs.length < CHUNK) break;
     }
-    await client.query('COMMIT');
-    res.status(202).json({ queued, totalAllocations: allocs.length });
+
+    res.status(202).json({ queued, totalAllocations });
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     res.status(500).json({ error: (err as Error).message });
@@ -485,11 +556,14 @@ async function handleCandidateSync(eventType: string, eventId: string, payload: 
   }
 }
 
+app.use(createSafeErrorHandler(logger));
+
 async function main(): Promise<void> {
   await runMigrations(pool);
   await s3.ensureBucket();
   const broker = await connectBroker();
-  startOutboxRelay(pool, broker.channel);
+  brokerHealthy = true;
+  const relay = startOutboxRelay(pool, broker.channel);
 
   const syncQueue = 'q.allocation.candidate_sync';
   await broker.channel.assertQueue(syncQueue, { durable: true, deadLetterExchange: EXCHANGE_DLX });
@@ -506,8 +580,16 @@ async function main(): Promise<void> {
     { prefetch: 25 },
   );
 
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     logger.info(`allocation-service listening on port ${PORT}`);
+  });
+
+  registerGracefulShutdown(logger, async () => {
+    relay.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await broker.connection.close().catch(() => {});
+    await pool.end();
+    redis.disconnect();
   });
 }
 

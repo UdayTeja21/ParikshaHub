@@ -1,7 +1,8 @@
-import { Pool } from 'pg';
 import { Redis } from 'ioredis';
 import { randomUUID } from 'node:crypto';
 import {
+  assertProductionConfig,
+  createDbPool,
   Logger,
   SystemClock,
   connectBroker,
@@ -10,19 +11,15 @@ import {
   insertOutboxEvent,
   claimEventIdempotent,
   ObjectStore,
+  registerGracefulShutdown,
   sha256Hex,
   QUEUES,
 } from '@parikshahub/shared';
 
-const logger = new Logger('scan-ingestion-worker');
+assertProductionConfig();
 
-const pool = new Pool({
-  host: process.env.POSTGRES_HOST ?? 'localhost',
-  port: Number(process.env.POSTGRES_PORT ?? 5432),
-  user: process.env.POSTGRES_USER ?? 'pariksha',
-  password: process.env.POSTGRES_PASSWORD ?? 'pariksha_secret',
-  database: process.env.POSTGRES_DB ?? 'pariksha_scoring',
-});
+const logger = new Logger('scan-ingestion-worker');
+const pool = createDbPool('pariksha_scoring');
 
 const redis = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379');
 const clock = new SystemClock(redis);
@@ -174,7 +171,7 @@ async function processScan(payload: ScanIngestPayload, eventId: string): Promise
 async function main(): Promise<void> {
   await s3.ensureBucket();
   const broker = await connectBroker();
-  startOutboxRelay(pool, broker.channel);
+  const relay = startOutboxRelay(pool, broker.channel);
   await consumeQueue<ScanIngestPayload>(
     broker.channel,
     QUEUES.SCAN_INGESTION,
@@ -184,6 +181,13 @@ async function main(): Promise<void> {
     { prefetch: 25 },
   );
   logger.info('scan-ingestion-worker started');
+
+  registerGracefulShutdown(logger, async () => {
+    relay.stop();
+    await broker.connection.close().catch(() => {});
+    await pool.end();
+    redis.disconnect();
+  });
 }
 
 main().catch((err) => {

@@ -1,11 +1,14 @@
 import express from 'express';
 import cors from 'cors';
-import { Pool } from 'pg';
 import { Redis } from 'ioredis';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
+  assertProductionConfig,
   correlationMiddleware,
+  createDbPool,
+  createSafeErrorHandler,
+  getCorsOptions,
   Logger,
   requireAuth,
   assertCandidateAccess,
@@ -14,8 +17,12 @@ import {
   consumeQueue,
   startOutboxRelay,
   insertOutboxEvent,
+  insertOutboxEventsBatch,
   claimEventIdempotent,
   ObjectStore,
+  registerGracefulShutdown,
+  registerObservabilityRoutes,
+  securityHeadersMiddleware,
   sha256Hex,
   normaliseScores,
   explainScoreDiff,
@@ -27,25 +34,30 @@ import {
 } from '@parikshahub/shared';
 import { runMigrations } from './db/migrate.js';
 
+assertProductionConfig();
+
 const logger = new Logger('scoring-service');
 const PORT = Number(process.env.PORT ?? 3003);
 
-const pool = new Pool({
-  host: process.env.POSTGRES_HOST ?? 'localhost',
-  port: Number(process.env.POSTGRES_PORT ?? 5432),
-  user: process.env.POSTGRES_USER ?? 'pariksha',
-  password: process.env.POSTGRES_PASSWORD ?? 'pariksha_secret',
-  database: process.env.POSTGRES_DB ?? 'pariksha_scoring',
-});
-
+const pool = createDbPool('pariksha_scoring');
 const redis = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379');
 const clock = new SystemClock(redis);
 const s3 = new ObjectStore();
 
+let brokerHealthy = false;
+
 const app = express();
-app.use(cors());
+app.use(securityHeadersMiddleware);
+app.use(cors(getCorsOptions()));
 app.use(express.json({ limit: '15mb' }));
 app.use(correlationMiddleware);
+
+registerObservabilityRoutes(app, {
+  serviceName: 'scoring-service',
+  pool,
+  redis,
+  brokerHealthy: () => brokerHealthy,
+});
 
 app.get('/health', async (_req, res) => {
   try {
@@ -486,7 +498,7 @@ app.post('/api/objections/:objectionId/resolve', requireAuth('admin', 'reviewer'
   }
 });
 
-// Trigger scoring / re-scoring across sheets (Scenario 8, 10, 11)
+// Trigger scoring / re-scoring across sheets in keyset-paginated 1,000-row batches
 app.post('/api/scoring/run', requireAuth('admin', 'service'), async (req, res) => {
   const keyVersion = Number(req.body?.keyVersion ?? 1);
   const shiftId = req.body?.shiftId ? String(req.body.shiftId) : null;
@@ -495,43 +507,69 @@ app.post('/api/scoring/run', requireAuth('admin', 'service'), async (req, res) =
 
   const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-    const sheetsRes = await client.query(
-      `SELECT sheet_id, candidate_id, shift_id, sheet_object_key
+    const countRes = await client.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt
        FROM answer_sheets
        WHERE status IN ('INGESTED', 'SCORED')
          AND (scored_key_version IS NULL OR scored_key_version < $1)
-         AND ($2::text IS NULL OR shift_id = $2)
-       ORDER BY sheet_id ASC`,
+         AND ($2::text IS NULL OR shift_id = $2)`,
       [keyVersion, shiftId],
     );
+    const totalSheets = Number(countRes.rows[0]?.cnt ?? 0);
 
     await client.query(
       `INSERT INTO scoring_runs (id, key_version, status, total_sheets, scored_sheets, created_at)
        VALUES ($1,$2,'QUEUED',$3,0,$4::timestamptz)`,
-      [runId, keyVersion, sheetsRes.rowCount ?? 0, nowIso],
+      [runId, keyVersion, totalSheets, nowIso],
     );
 
-    // Enqueue individual/batched scoring jobs so worker crash halfway resumes seamlessly
-    for (const s of sheetsRes.rows) {
-      await insertOutboxEvent(client, {
-        routingKey: 'scoring.job.v1',
-        eventType: 'scoring.job.requested',
-        version: 1,
-        producer: 'scoring-service',
-        occurredAt: nowIso,
-        payload: {
-          scoringRunId: runId,
-          sheetId: s.sheet_id,
-          candidateId: s.candidate_id,
-          shiftId: s.shift_id,
-          keyVersion,
-        },
-      });
+    const CHUNK = 1000;
+    let lastSheetId = '';
+    while (true) {
+      await client.query('BEGIN');
+      const sheetsRes = await client.query<{
+        sheet_id: string;
+        candidate_id: string;
+        shift_id: string;
+      }>(
+        `SELECT sheet_id, candidate_id, shift_id
+         FROM answer_sheets
+         WHERE status IN ('INGESTED', 'SCORED')
+           AND (scored_key_version IS NULL OR scored_key_version < $1)
+           AND ($2::text IS NULL OR shift_id = $2)
+           AND sheet_id > $3
+         ORDER BY sheet_id ASC
+         LIMIT $4`,
+        [keyVersion, shiftId, lastSheetId, CHUNK],
+      );
+      if (sheetsRes.rows.length === 0) {
+        await client.query('COMMIT');
+        break;
+      }
+      lastSheetId = sheetsRes.rows[sheetsRes.rows.length - 1].sheet_id;
+
+      await insertOutboxEventsBatch(
+        client,
+        sheetsRes.rows.map((s) => ({
+          routingKey: 'scoring.job.v1',
+          eventType: 'scoring.job.requested',
+          version: 1,
+          producer: 'scoring-service',
+          occurredAt: nowIso,
+          payload: {
+            scoringRunId: runId,
+            sheetId: s.sheet_id,
+            candidateId: s.candidate_id,
+            shiftId: s.shift_id,
+            keyVersion,
+          },
+        })),
+      );
+      await client.query('COMMIT');
+      if (sheetsRes.rows.length < CHUNK) break;
     }
 
-    await client.query('COMMIT');
-    res.status(202).json({ scoringRunId: runId, keyVersion, totalSheets: sheetsRes.rowCount ?? 0 });
+    res.status(202).json({ scoringRunId: runId, keyVersion, totalSheets });
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     res.status(500).json({ error: (err as Error).message });
@@ -689,23 +727,38 @@ app.post('/api/results/publish', requireAuth('admin', 'service'), async (req, re
       };
     });
 
-    await insertOutboxEvent(client, {
-      routingKey: 'normalisation.computed.v1',
-      eventType: 'normalisation.computed',
-      version: 1,
-      producer: 'scoring-service',
-      occurredAt: nowIso,
-      payload: {
-        normalisationVersion: d.normalisationVersion,
-        keyVersion: d.keyVersion,
-        revisionNumber: d.revisionNumber,
-        reason: d.reason,
-        overallMean: normOut.overallMean,
-        overallStdDev: normOut.overallStdDev,
-        shiftStats: normOut.shiftStats,
-        scores: scoresPayload,
-      },
-    });
+    // Chunk normalised score events (<=1,000 candidates per RabbitMQ message) for 9-lakh scale
+    const NORM_CHUNK = 1000;
+    const totalBatches = Math.max(1, Math.ceil(scoresPayload.length / NORM_CHUNK));
+    const normEvents = [];
+    for (let b = 0; b < totalBatches; b++) {
+      const slice = scoresPayload.slice(b * NORM_CHUNK, (b + 1) * NORM_CHUNK);
+      normEvents.push({
+        routingKey: 'normalisation.computed.v1',
+        eventType: 'normalisation.computed',
+        version: 1,
+        producer: 'scoring-service',
+        occurredAt: nowIso,
+        payload: {
+          normalisationVersion: d.normalisationVersion,
+          keyVersion: d.keyVersion,
+          revisionNumber: d.revisionNumber,
+          reason: d.reason,
+          overallMean: normOut.overallMean,
+          overallStdDev: normOut.overallStdDev,
+          shiftStats: normOut.shiftStats,
+          batchIndex: b,
+          totalBatches,
+          totalCandidates: scoresPayload.length,
+          scores: slice,
+        },
+      });
+    }
+
+    const EVENT_BATCH = 50;
+    for (let i = 0; i < normEvents.length; i += EVENT_BATCH) {
+      await insertOutboxEventsBatch(client, normEvents.slice(i, i + EVENT_BATCH));
+    }
 
     const publicationId = `PUB-REV${d.revisionNumber}-${randomUUID().slice(0, 6)}`;
     await insertOutboxEvent(client, {
@@ -776,11 +829,14 @@ async function handleProfileSync(eventType: string, eventId: string, payload: un
   }
 }
 
+app.use(createSafeErrorHandler(logger));
+
 async function main(): Promise<void> {
   await runMigrations(pool);
   await s3.ensureBucket();
   const broker = await connectBroker();
-  startOutboxRelay(pool, broker.channel);
+  brokerHealthy = true;
+  const relay = startOutboxRelay(pool, broker.channel);
 
   const syncQueue = 'q.scoring.profile_sync';
   await broker.channel.assertQueue(syncQueue, { durable: true, deadLetterExchange: EXCHANGE_DLX });
@@ -796,8 +852,16 @@ async function main(): Promise<void> {
     { prefetch: 25 },
   );
 
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     logger.info(`scoring-service listening on port ${PORT}`);
+  });
+
+  registerGracefulShutdown(logger, async () => {
+    relay.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await broker.connection.close().catch(() => {});
+    await pool.end();
+    redis.disconnect();
   });
 }
 

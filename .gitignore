@@ -9,11 +9,13 @@ build/
 .env
 .env.*
 !.env.example
+infra/nginx/certs/
 
 # Logs, Coverage & Test Artifacts
 *.log
 npm-debug.log*
 coverage/
+.vitest/
 *.pdf
 
 # OS & Editor Files
