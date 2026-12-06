@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
+import { Upload } from 'lucide-react';
 import { apiFetch, StatusBadge, type AuthState } from '../types';
+import { LocationPreferencesGrid } from './LocationPreferences';
 
 interface CandidatePortalProps {
   auth: AuthState | null;
@@ -11,12 +13,33 @@ interface CandidatePortalProps {
   resultData: Record<string, any> | null;
   notifs: Array<Record<string, any>>;
   photoPreviewUrl: string | null;
+  savedCandidates?: Array<{ userId: string; name: string }>;
   onSwitchCandidate: (id: string) => Promise<void>;
   onRefresh: (id?: string, token?: string) => Promise<void>;
-  onRegistered: (id: string, token: string) => Promise<void>;
+  onRegistered: (id: string, token: string, name: string, password: string) => Promise<void>;
   onVerifyQrJump: (qrToken: string) => void;
   showSuccess: (title: string, msg: string, detail?: string) => void;
   showError: (title: string, err: unknown) => void;
+}
+
+function nextSequentialCandId(currentId: string, existing: Array<{ userId: string }> = []): string {
+  const used = new Set(existing.map((c) => c.userId.toUpperCase()));
+  used.add(currentId.trim().toUpperCase());
+  const match = currentId.trim().match(/^(.*?)(\d+)$/);
+  if (match) {
+    const prefix = match[1];
+    const width = match[2].length;
+    let num = Number(match[2]) + 1;
+    while (used.has(`${prefix}${String(num).padStart(width, '0')}`.toUpperCase())) {
+      num += 1;
+    }
+    return `${prefix}${String(num).padStart(width, '0')}`;
+  }
+  let num = 101;
+  while (used.has(`CAND-${num}`)) {
+    num += 1;
+  }
+  return `CAND-${num}`;
 }
 
 export function CandidatePortal({
@@ -29,6 +52,7 @@ export function CandidatePortal({
   resultData,
   notifs,
   photoPreviewUrl,
+  savedCandidates = [],
   onSwitchCandidate,
   onRefresh,
   onRegistered,
@@ -36,19 +60,26 @@ export function CandidatePortal({
   showSuccess,
   showError,
 }: CandidatePortalProps) {
-  const [newCandId, setNewCandId] = useState('CAND-101');
-  const [newCandName, setNewCandName] = useState('Rohan Verma');
-  const [newCandPassword, setNewCandPassword] = useState('Cand@2026');
-  const [newCandDob, setNewCandDob] = useState('1999-03-15');
+  const [newCandId, setNewCandId] = useState(() => nextSequentialCandId('CAND-100', savedCandidates));
+  const [newCandName, setNewCandName] = useState('');
+  const [newCandPassword, setNewCandPassword] = useState('');
+  const [newCandDob, setNewCandDob] = useState('');
+  const [newCandPhone, setNewCandPhone] = useState('');
+  const [newCandEmail, setNewCandEmail] = useState('');
   const [newCandPref1, setNewCandPref1] = useState('DIST-01');
   const [newCandPref2, setNewCandPref2] = useState('DIST-02');
   const [newCandPref3, setNewCandPref3] = useState('DIST-03');
   const [newCandGf, setNewCandGf] = useState(false);
   const [newCandScribe, setNewCandScribe] = useState(false);
   const [newCandWaived, setNewCandWaived] = useState(false);
+  const [regPhotoBase64, setRegPhotoBase64] = useState<string | undefined>(undefined);
+  const [regPhotoName, setRegPhotoName] = useState<string | null>(null);
+  const [regPhotoPreview, setRegPhotoPreview] = useState<string | null>(null);
+  const [submittingRegistration, setSubmittingRegistration] = useState(false);
   const [selectedPhotoBase64, setSelectedPhotoBase64] = useState<string | undefined>(undefined);
   const [selectedPhotoName, setSelectedPhotoName] = useState<string | null>(null);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [issuingAdmit, setIssuingAdmit] = useState(false);
 
   const [objShift, setObjShift] = useState('SHIFT-1');
   const [objQ, setObjQ] = useState(1);
@@ -71,8 +102,9 @@ export function CandidatePortal({
       reader.readAsDataURL(file);
     });
 
-    // Resize oversized photos client-side while preserving small PNG/JPEG/SVG files verbatim
-    if (file.size <= 1.5 * 1024 * 1024 || file.type === 'image/svg+xml') {
+    // Preserve small PNG/JPEG/SVG verbatim; normalize WebP/GIF/oversized images to crisp JPEG for PDF embedding
+    const isPdfNativeImage = file.type === 'image/jpeg' || file.type === 'image/png';
+    if ((isPdfNativeImage && file.size <= 1.5 * 1024 * 1024) || file.type === 'image/svg+xml') {
       return rawDataUrl.includes(',') ? rawDataUrl.split(',')[1] : rawDataUrl;
     }
 
@@ -92,8 +124,10 @@ export function CandidatePortal({
     if (!ctx) {
       return rawDataUrl.includes(',') ? rawDataUrl.split(',')[1] : rawDataUrl;
     }
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    const compressedUrl = canvas.toDataURL('image/jpeg', 0.88);
+    const compressedUrl = canvas.toDataURL('image/jpeg', 0.9);
     return compressedUrl.split(',')[1];
   }
 
@@ -112,19 +146,65 @@ export function CandidatePortal({
         },
         auth.token,
       );
+      if (latestCard && upd.photo_object_key) {
+        for (let i = 0; i < 12; i++) {
+          await new Promise((r) => setTimeout(r, 350));
+          const st = await apiFetch<{ latest?: Record<string, any> }>(
+            `/api/admit-cards/${encodeURIComponent(candId)}/status`,
+            {},
+            auth.token,
+          ).catch(() => null);
+          if (st?.latest?.status === 'VALID' && st.latest.photo_object_key === upd.photo_object_key) {
+            break;
+          }
+        }
+      }
       await onRefresh(candId, auth.token);
-      setTimeout(() => void onRefresh(candId, auth.token), 900);
       showSuccess(
         'Photo Uploaded Successfully',
         `${fileLabel ? `"${fileLabel}"` : 'New photo'} uploaded and saved for ${candId} (Photo v${upd.photo_version ?? 'next'}).`,
         cardReady
-          ? 'Old admit card QR is now marked INVALID and priority-10 admit card PDF reissue has been queued.'
-          : 'Your uploaded photo is now active in your candidate profile.',
+          ? 'Old admit card QR was marked INVALID and a new E-Admit Card PDF with your updated photo is ready to download.'
+          : 'Your uploaded photo is now active in your candidate profile and will appear on your E-Admit Card.',
       );
     } catch (e) {
       showError('Photo Upload Failed', e);
     } finally {
       setUploadingPhoto(false);
+    }
+  }
+
+  function resetRegistrationForm(justCreatedId?: string) {
+    const extra = justCreatedId ? [...savedCandidates, { userId: justCreatedId }] : savedCandidates;
+    setNewCandId(nextSequentialCandId(justCreatedId ?? newCandId, extra));
+    setNewCandName('');
+    setNewCandPassword('');
+    setNewCandDob('');
+    setNewCandPhone('');
+    setNewCandEmail('');
+    setNewCandPref1('DIST-01');
+    setNewCandPref2('DIST-02');
+    setNewCandPref3('DIST-03');
+    setNewCandGf(false);
+    setNewCandScribe(false);
+    setNewCandWaived(false);
+    setRegPhotoBase64(undefined);
+    setRegPhotoName(null);
+    setRegPhotoPreview(null);
+  }
+
+  async function handleRegPhotoChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const b64 = await readAndOptimizeImage(file);
+      setRegPhotoBase64(b64);
+      setRegPhotoName(file.name);
+      setRegPhotoPreview(`data:${file.type || 'image/jpeg'};base64,${b64}`);
+      showSuccess('Registration Photo Ready', `Attached "${file.name}" for the new registration.`);
+    } catch (err) {
+      showError('Invalid Photo', err);
     }
   }
 
@@ -150,31 +230,87 @@ export function CandidatePortal({
     }
   }
 
+  async function ensureValidAdmitCard(): Promise<Record<string, any> | null> {
+    if (!auth?.token) return null;
+    const expectedPhotoKey = candApp?.photo_object_key as string | undefined;
+    if (
+      latestCard?.status === 'VALID' &&
+      (!expectedPhotoKey || !latestCard.photo_object_key || latestCard.photo_object_key === expectedPhotoKey)
+    ) {
+      return latestCard;
+    }
+
+    await apiFetch(
+      `/api/allocations/${encodeURIComponent(candId)}/issue-admit-card`,
+      { method: 'POST' },
+      auth.token,
+    );
+
+    for (let i = 0; i < 20; i++) {
+      const statusRes = await apiFetch<{ latest?: Record<string, any> }>(
+        `/api/admit-cards/${encodeURIComponent(candId)}/status`,
+        {},
+        auth.token,
+      );
+      if (
+        statusRes.latest?.status === 'VALID' &&
+        (!expectedPhotoKey || !statusRes.latest.photo_object_key || statusRes.latest.photo_object_key === expectedPhotoKey)
+      ) {
+        await onRefresh();
+        return statusRes.latest;
+      }
+      await new Promise((r) => setTimeout(r, 350));
+    }
+    await onRefresh();
+    return null;
+  }
+
   async function downloadAdmitPdf() {
     if (!auth?.token) return;
-    if (latestCard?.status !== 'VALID') {
+    if (!appSubmitted) {
+      showError('Application Required', 'Please register or load your candidate application first.');
+      return;
+    }
+    if (!feeSettled) {
       showError(
-        'Admit Card Not Ready',
-        'No active VALID admit card exists yet for this candidate. Complete fee settlement, allocation, and admit card generation first.',
+        'Exam Fee Required',
+        'Please complete the ₹500 Exam Fee payment first to unlock seat allocation and your QR-verified E-Admit Card.',
       );
       return;
     }
-    const res = await fetch(`/api/admit-cards/${candId}/download?t=${Date.now()}`, {
-      cache: 'no-store',
-      headers: { authorization: `Bearer ${auth.token}` },
-    });
-    if (!res.ok) {
-      showError('Admit Card Download Unavailable', await res.text());
-      return;
+
+    setIssuingAdmit(true);
+    try {
+      const activeCard = await ensureValidAdmitCard();
+      if (activeCard?.status !== 'VALID') {
+        showError(
+          'Admit Card Generation Queued',
+          'Your seat allocation and E-Admit Card PDF are being generated in the background. Click Download again in a few seconds.',
+        );
+        return;
+      }
+
+      const res = await fetch(`/api/admit-cards/${encodeURIComponent(candId)}/download?t=${Date.now()}`, {
+        cache: 'no-store',
+        headers: { authorization: `Bearer ${auth.token}` },
+      });
+      if (!res.ok) {
+        showError('Admit Card Download Unavailable', await res.text());
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `admit-card-${candId}-v${activeCard.card_version ?? 1}.pdf`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showSuccess('Admit Card Downloaded', `PDF admit card v${activeCard.card_version ?? 1} for ${candId} saved.`);
+    } catch (err) {
+      showError('Admit Card Issuance Failed', err);
+    } finally {
+      setIssuingAdmit(false);
     }
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `admit-card-${candId}-v${latestCard.card_version ?? 1}.pdf`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showSuccess('Admit Card Downloaded', `PDF admit card v${latestCard.card_version ?? 1} for ${candId} saved.`);
   }
 
   return (
@@ -225,7 +361,7 @@ export function CandidatePortal({
             : !feeSettled
               ? 'Click "Pay ₹500 Exam Fee" below to settle fees and unlock centre allocation.'
               : !cardReady
-                ? 'Run Allocation & Admit Card Generation in Tab 2 (Controller / Admin), then refresh here to download your PDF.'
+                ? 'Exam fee settled! Click "Issue & Download Admit Card PDF" below to allocate your exam centre and generate your QR-signed E-Admit Card.'
                 : !resultPublished
                   ? 'Download your QR-signed E-Admit Card PDF! Next: Admin ingests OMR scans & publishes results.'
                   : 'Your scorecard is published! Check Marks Diff explanation or file an objection if needed.'}
@@ -248,28 +384,43 @@ export function CandidatePortal({
             <input value={candId} onChange={(e) => setCandId(e.target.value)} placeholder="CAND-001" />
           </div>
           <div className="field">
-            <label>Quick-Pick Demo Candidate</label>
+            <label>Quick-Pick Candidate</label>
             <select
-              value={/^CAND-0(0[1-9]|10)$/.test(candId) ? candId : ''}
+              value={
+                /^CAND-0(0[1-9]|10)$/.test(candId) || savedCandidates.some((c) => c.userId === candId)
+                  ? candId
+                  : ''
+              }
               onChange={(e) => {
                 if (e.target.value) void onSwitchCandidate(e.target.value);
               }}
             >
-              <option value="">-- Select seeded candidate --</option>
+              <option value="">-- Select seeded or registered candidate --</option>
               {Array.from({ length: 10 }, (_, i) => `CAND-${String(i + 1).padStart(3, '0')}`).map((id) => (
                 <option key={id} value={id}>
                   {id}
                 </option>
               ))}
+              {savedCandidates.map((c) => (
+                <option key={c.userId} value={c.userId}>
+                  {c.userId} ({c.name})
+                </option>
+              ))}
             </select>
           </div>
           <div className="field">
-            <label>Upload New Photo (PNG/JPG)</label>
-            <input type="file" accept="image/*" disabled={uploadingPhoto} onChange={(e) => void handlePhotoFileChange(e)} />
+            <label htmlFor="workspace-photo-input">Upload New Photo (PNG / JPG)</label>
+            <input
+              id="workspace-photo-input"
+              type="file"
+              accept="image/*"
+              disabled={uploadingPhoto}
+              onChange={(e) => void handlePhotoFileChange(e)}
+            />
             {(uploadingPhoto || selectedPhotoName) && (
-              <div style={{ fontSize: '0.75rem', marginTop: 4, color: uploadingPhoto ? 'var(--primary)' : 'var(--success, #15803d)' }}>
+              <div style={{ fontSize: '0.75rem', marginTop: 4, fontWeight: 600, color: uploadingPhoto ? 'var(--primary)' : 'var(--success, #059669)' }}>
                 {uploadingPhoto
-                  ? 'Uploading photo to S3...'
+                  ? 'Uploading photo & updating Admit Card...'
                   : appSubmitted
                     ? `Uploaded: ${selectedPhotoName}`
                     : `Attached for registration: ${selectedPhotoName}`}
@@ -308,10 +459,14 @@ export function CandidatePortal({
                   // Also reconcile in case timeout occurred
                   await apiFetch(`/api/payments/${init.order.id}/reconcile`, { method: 'POST' }, auth?.token).catch(() => {});
                 }
+                // Trigger automatic seat allocation + E-Admit Card generation once fee settles
+                await new Promise((r) => setTimeout(r, 450));
+                await apiFetch(`/api/allocations/${encodeURIComponent(candId)}/issue-admit-card`, { method: 'POST' }, auth?.token).catch(() => {});
+                await new Promise((r) => setTimeout(r, 600));
                 await onRefresh();
                 showSuccess(
                   'Successfully Paid ₹500',
-                  `Exam fee payment confirmed for ${candId}.`,
+                  `Exam fee payment confirmed for ${candId}. Seat allocation & E-Admit Card generation queued.`,
                   init.order?.id ? `Order ID: ${init.order.id}${init.gatewayTimedOut ? ' (Reconciled after gateway timeout)' : ''}` : undefined,
                 );
               } catch (e) {
@@ -321,15 +476,35 @@ export function CandidatePortal({
           >
             {feeSettled ? `Fee Settled (${candApp?.fee_status})` : 'Pay ₹500 Exam Fee'}
           </button>
+          <label
+            htmlFor="workspace-photo-input"
+            className="btn"
+            style={{
+              background: '#eef2ff',
+              borderColor: '#a5b4fc',
+              color: '#3730a3',
+              opacity: uploadingPhoto ? 0.6 : 1,
+              pointerEvents: uploadingPhoto ? 'none' : 'auto',
+            }}
+          >
+            <Upload className="w-4 h-4" />
+            {uploadingPhoto ? 'Uploading Photo...' : 'Upload Photo (PNG/JPG)'}
+          </label>
           <button
             className="btn"
             disabled={uploadingPhoto}
             onClick={() => void uploadPhotoToServer(selectedPhotoBase64, selectedPhotoName ?? undefined)}
           >
-            {uploadingPhoto ? 'Uploading Photo...' : 'Update Photo (Urgent Reissue)'}
+            {uploadingPhoto ? 'Reissuing...' : 'Reissue Photo Card'}
           </button>
-          <button className="btn btn-success" onClick={() => void downloadAdmitPdf()}>
-            Download Admit Card PDF
+          <button className="btn btn-success" disabled={issuingAdmit} onClick={() => void downloadAdmitPdf()}>
+            {issuingAdmit
+              ? 'Generating Admit Card...'
+              : cardReady
+                ? 'Download Admit Card PDF'
+                : feeSettled
+                  ? 'Issue & Download Admit Card PDF'
+                  : 'Download Admit Card PDF'}
           </button>
         </div>
 
@@ -508,49 +683,69 @@ export function CandidatePortal({
       {/* Registration & Objection Forms */}
       <div className="grid-2">
         <div className="card">
-          <h3 className="card-title">Register New Candidate Application</h3>
-          <p className="card-subtitle">Submit a new application with district preferences, accessibility accommodations, and photo.</p>
+          <div className="card-title">
+            <span>Register New Candidate Application</span>
+            <button
+              className="btn"
+              style={{ minHeight: 28, padding: '2px 10px', fontSize: '0.76rem' }}
+              onClick={() => resetRegistrationForm()}
+            >
+              Reset Form
+            </button>
+          </div>
+          <p className="card-subtitle">Submit a dynamic application; once saved, the workspace updates and this form resets cleanly for the next candidate.</p>
           <div className="form-grid">
             <div className="field">
               <label>New Candidate ID</label>
-              <input value={newCandId} onChange={(e) => setNewCandId(e.target.value)} />
+              <input value={newCandId} onChange={(e) => setNewCandId(e.target.value)} placeholder="e.g. CAND-101" />
             </div>
             <div className="field">
               <label>Full Name</label>
-              <input value={newCandName} onChange={(e) => setNewCandName(e.target.value)} />
+              <input value={newCandName} onChange={(e) => setNewCandName(e.target.value)} placeholder="Enter full name" />
             </div>
             <div className="field">
               <label>Account Password (min 6 chars)</label>
-              <input type="password" value={newCandPassword} onChange={(e) => setNewCandPassword(e.target.value)} />
+              <input
+                type="password"
+                value={newCandPassword}
+                onChange={(e) => setNewCandPassword(e.target.value)}
+                placeholder="Min 6 characters"
+              />
             </div>
             <div className="field">
-              <label>Date of Birth</label>
-              <input value={newCandDob} onChange={(e) => setNewCandDob(e.target.value)} />
+              <label>Date of Birth (YYYY-MM-DD)</label>
+              <input type="date" value={newCandDob} onChange={(e) => setNewCandDob(e.target.value)} />
             </div>
             <div className="field">
-              <label>District Pref 1</label>
-              <select value={newCandPref1} onChange={(e) => setNewCandPref1(e.target.value)}>
-                {Array.from({ length: 30 }, (_, i) => `DIST-${String(i + 1).padStart(2, '0')}`).map((d) => (
-                  <option key={d} value={d}>{d}</option>
-                ))}
-              </select>
+              <label>Mobile Number</label>
+              <input value={newCandPhone} onChange={(e) => setNewCandPhone(e.target.value)} placeholder="e.g. 9347973224" />
             </div>
             <div className="field">
-              <label>District Pref 2</label>
-              <select value={newCandPref2} onChange={(e) => setNewCandPref2(e.target.value)}>
-                {Array.from({ length: 30 }, (_, i) => `DIST-${String(i + 1).padStart(2, '0')}`).map((d) => (
-                  <option key={d} value={d}>{d}</option>
-                ))}
-              </select>
+              <label>Email Address</label>
+              <input type="email" value={newCandEmail} onChange={(e) => setNewCandEmail(e.target.value)} placeholder="candidate@example.com" />
             </div>
             <div className="field">
-              <label>District Pref 3</label>
-              <select value={newCandPref3} onChange={(e) => setNewCandPref3(e.target.value)}>
-                {Array.from({ length: 30 }, (_, i) => `DIST-${String(i + 1).padStart(2, '0')}`).map((d) => (
-                  <option key={d} value={d}>{d}</option>
-                ))}
-              </select>
+              <label>Registration Photo (Optional)</label>
+              <input type="file" accept="image/*" onChange={(e) => void handleRegPhotoChange(e)} />
+              {regPhotoName && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
+                  {regPhotoPreview && (
+                    <img src={regPhotoPreview} alt="Preview" style={{ width: 28, height: 32, objectFit: 'cover', borderRadius: 4 }} />
+                  )}
+                  <span style={{ fontSize: '0.75rem', color: 'var(--success, #15803d)' }}>Ready: {regPhotoName}</span>
+                </div>
+              )}
             </div>
+          </div>
+          <div style={{ marginTop: 12 }}>
+            <LocationPreferencesGrid
+              pref1={newCandPref1}
+              pref2={newCandPref2}
+              pref3={newCandPref3}
+              onChangePref1={setNewCandPref1}
+              onChangePref2={setNewCandPref2}
+              onChangePref3={setNewCandPref3}
+            />
           </div>
           <div className="checkbox-row" style={{ marginTop: 10 }}>
             <label><input type="checkbox" checked={newCandGf} onChange={(e) => setNewCandGf(e.target.checked)} /> Ground Floor Seat</label>
@@ -560,17 +755,46 @@ export function CandidatePortal({
           <div className="btn-row" style={{ marginTop: 12 }}>
             <button
               className="btn btn-primary"
+              disabled={submittingRegistration}
               onClick={async () => {
+                const targetId = newCandId.trim();
+                const targetName = newCandName.trim();
+                const targetPw = newCandPassword;
+                const targetDob = newCandDob.trim();
+                const targetPhone = newCandPhone.trim();
+                const targetEmail = newCandEmail.trim() || `${targetId.toLowerCase()}@example.com`;
+
+                if (!/^[A-Za-z0-9_-]{3,40}$/.test(targetId)) {
+                  showError('Invalid Candidate ID', 'Candidate ID must be 3-40 characters (letters, numbers, - or _).');
+                  return;
+                }
+                if (targetName.length < 2) {
+                  showError('Invalid Name', 'Please enter the candidate full name.');
+                  return;
+                }
+                if (targetPw.length < 6) {
+                  showError('Invalid Password', 'Password must be at least 6 characters.');
+                  return;
+                }
+                if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDob)) {
+                  showError('Invalid Date of Birth', 'Please select or enter Date of Birth in YYYY-MM-DD format.');
+                  return;
+                }
+                if (targetPhone.length < 5) {
+                  showError('Invalid Mobile Number', 'Please enter a valid mobile number.');
+                  return;
+                }
+
+                setSubmittingRegistration(true);
                 try {
-                  const targetId = newCandId.trim();
                   let token = '';
                   const regResp = await fetch('/api/auth/register', {
                     method: 'POST',
                     headers: { 'content-type': 'application/json' },
                     body: JSON.stringify({
                       candidateId: targetId,
-                      name: newCandName,
-                      password: newCandPassword,
+                      name: targetName,
+                      password: targetPw,
                     }),
                   });
                   if (regResp.ok) {
@@ -578,7 +802,7 @@ export function CandidatePortal({
                   } else if (regResp.status === 409) {
                     const loginJson = await apiFetch<{ token: string }>('/api/auth/login', {
                       method: 'POST',
-                      body: JSON.stringify({ userId: targetId, password: newCandPassword, role: 'candidate' }),
+                      body: JSON.stringify({ userId: targetId, password: targetPw, role: 'candidate' }),
                     });
                     token = loginJson.token;
                   } else {
@@ -591,32 +815,37 @@ export function CandidatePortal({
                       method: 'POST',
                       body: JSON.stringify({
                         candidateId: targetId,
-                        name: newCandName,
-                        dob: newCandDob,
-                        phone: '9999988888',
-                        email: `${targetId.toLowerCase()}@example.com`,
+                        name: targetName,
+                        dob: targetDob,
+                        phone: targetPhone,
+                        email: targetEmail,
                         districtPrefs: [newCandPref1, newCandPref2, newCandPref3],
                         needsGroundFloor: newCandGf,
                         needsScribe: newCandScribe,
                         feeWaived: newCandWaived,
-                        photoBase64: selectedPhotoBase64,
+                        photoBase64: regPhotoBase64 ?? selectedPhotoBase64,
                       }),
                     },
                     token,
                   );
                   setCandId(targetId);
-                  await onRegistered(targetId, token);
+                  await onRegistered(targetId, token, targetName, targetPw);
+                  resetRegistrationForm(targetId);
+                  setSelectedPhotoBase64(undefined);
+                  setSelectedPhotoName(null);
                   showSuccess(
-                    'Account & Application Registered',
-                    `Account and application ${created.id} registered for ${newCandName}.`,
+                    'Account & Application Saved',
+                    `Application ${created.id} saved for ${targetName}. Workspace switched to ${targetId} and form refreshed for next registration.`,
                     newCandWaived ? 'Fee Status: WAIVED (Ready for Allocation)' : 'Next Step: Click "Pay ₹500 Exam Fee" above.',
                   );
                 } catch (e) {
                   showError('Application Submission Failed', e);
+                } finally {
+                  setSubmittingRegistration(false);
                 }
               }}
             >
-              Create Account & Submit Application
+              {submittingRegistration ? 'Saving Registration...' : 'Create Account & Submit Application'}
             </button>
           </div>
         </div>

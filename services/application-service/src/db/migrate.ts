@@ -73,7 +73,31 @@ CREATE TABLE IF NOT EXISTS refund_ledger (
   gateway_refund_id TEXT NOT NULL,
   refunded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS auth_audit_logs (
+  id BIGSERIAL PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  role TEXT,
+  action TEXT NOT NULL, -- LOGIN_SUCCESS | LOGIN_FAILED | REGISTER_SUCCESS
+  ip_address TEXT,
+  detail TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_auth_audit_created ON auth_audit_logs (created_at DESC);
 `;
+
+const REAL_CANDIDATE_NAMES = [
+  'Aarav Sharma',
+  'Diya Nair',
+  'Vivaan Reddy',
+  'Ananya Patel',
+  'Ishaan Verma',
+  'Meera Krishnan',
+  'Kabir Kulkarni',
+  'Sneha Deshmukh',
+  'Arjun Rao',
+  'Kavya Iyer',
+];
 
 async function seedBootstrapUsers(pool: Pool): Promise<void> {
   const adminPw = process.env.DEMO_ADMIN_PASSWORD ?? 'Admin@2026';
@@ -87,17 +111,17 @@ async function seedBootstrapUsers(pool: Pool): Promise<void> {
   const candHash = hashPassword(candPw);
 
   const bootstrapUsers: Array<[string, string, string, string | null, string]> = [
-    ['admin-1', 'admin', 'Controller of Examinations', null, adminHash],
-    ['seed-admin', 'admin', 'Bootstrap Seeder Admin', null, adminHash],
-    ['runner-admin', 'admin', 'Scenario Test Admin', null, adminHash],
-    ['reviewer-1', 'reviewer', 'Chief Subject Expert Reviewer', null, reviewerHash],
-    ['runner-reviewer', 'reviewer', 'Scenario Test Reviewer', null, reviewerHash],
-    ['DEPT-01', 'department', 'Saptagiri Department 1', 'DEPT-01', deptHash],
+    ['admin-1', 'admin', 'Dr. R. Subramanian (Controller of Examinations)', null, adminHash],
+    ['seed-admin', 'admin', 'System Seeder Admin', null, adminHash],
+    ['runner-admin', 'admin', 'Automated Test Admin', null, adminHash],
+    ['reviewer-1', 'reviewer', 'Prof. M. Jayalakshmi (Chief Reviewer)', null, reviewerHash],
+    ['runner-reviewer', 'reviewer', 'Automated Test Reviewer', null, reviewerHash],
+    ['DEPT-01', 'department', 'Revenue & Land Administration Dept.', 'DEPT-01', deptHash],
   ];
 
   for (let i = 1; i <= 10; i++) {
     const cid = `CAND-${String(i).padStart(3, '0')}`;
-    const cname = i === 1 ? 'Aarav Sharma' : i === 2 ? 'Diya Nair' : `Candidate ${i}`;
+    const cname = REAL_CANDIDATE_NAMES[i - 1] ?? `Applicant ${i}`;
     bootstrapUsers.push([cid, 'candidate', cname, null, candHash]);
   }
 

@@ -156,6 +156,73 @@ export function allocateSeats(
   return { assignments, unallocated };
 }
 
+function findMatchingSlot(
+  app: ApplicantForAllocation,
+  mutableSlots: MutableSlot[],
+  byDistrict: Map<string, MutableSlot[]>,
+): SeatAssignment | null {
+  for (const prefDistrict of app.districtPrefs) {
+    for (const slot of byDistrict.get(prefDistrict) ?? []) {
+      if (canFit(slot, app)) {
+        return assignToSlot(slot, app);
+      }
+    }
+  }
+  for (const slot of mutableSlots) {
+    if (canFit(slot, app)) {
+      return assignToSlot(slot, app);
+    }
+  }
+  return null;
+}
+
+function buildDistrictIndex(mutableSlots: MutableSlot[]): Map<string, MutableSlot[]> {
+  const byDistrict = new Map<string, MutableSlot[]>();
+  for (const s of mutableSlots) {
+    if (s.isCancelled) continue;
+    const arr = byDistrict.get(s.districtId) ?? [];
+    arr.push(s);
+    byDistrict.set(s.districtId, arr);
+  }
+  return byDistrict;
+}
+
+/**
+ * Allocates a single new fee-settled applicant into remaining capacity
+ * without disturbing any existing seat assignments.
+ */
+export function allocateSingleApplicant(
+  app: ApplicantForAllocation,
+  existingAssignments: SeatAssignment[],
+  slots: CentreShiftSlot[],
+): SeatAssignment | null {
+  const mutableSlots: MutableSlot[] = [...slots]
+    .sort((a, b) => a.centreId.localeCompare(b.centreId) || a.shiftId.localeCompare(b.shiftId))
+    .map((s) => ({
+      ...s,
+      usedTotal: 0,
+      usedGroundFloor: 0,
+      usedScribe: 0,
+      nextSeatNumber: 1,
+    }));
+
+  const slotIndex = new Map<string, MutableSlot>();
+  for (const s of mutableSlots) {
+    slotIndex.set(`${s.centreId}::${s.shiftId}`, s);
+  }
+  for (const a of existingAssignments) {
+    const slot = slotIndex.get(`${a.centreId}::${a.shiftId}`);
+    if (slot) {
+      slot.usedTotal += 1;
+      if (a.groundFloor) slot.usedGroundFloor += 1;
+      if (a.scribeAssigned) slot.usedScribe += 1;
+      slot.nextSeatNumber = Math.max(slot.nextSeatNumber, a.seatNumber + 1);
+    }
+  }
+
+  return findMatchingSlot(app, mutableSlots, buildDistrictIndex(mutableSlots));
+}
+
 /**
  * Minimal-disruption reallocation when a centre is cancelled:
  * - Unaffected candidates keep their exact existing centre, shift, and seatNumber.
@@ -207,36 +274,13 @@ export function reallocateCancelledCentre(
   }
 
   displaced.sort(compareApplicants);
-  const byDistrict = new Map<string, MutableSlot[]>();
-  for (const s of mutableSlots) {
-    if (s.isCancelled) continue;
-    const arr = byDistrict.get(s.districtId) ?? [];
-    arr.push(s);
-    byDistrict.set(s.districtId, arr);
-  }
+  const byDistrict = buildDistrictIndex(mutableSlots);
 
   const reallocated: SeatAssignment[] = [];
   const unallocated: string[] = [];
 
   for (const app of displaced) {
-    let placed: SeatAssignment | null = null;
-    for (const prefDistrict of app.districtPrefs) {
-      for (const slot of byDistrict.get(prefDistrict) ?? []) {
-        if (canFit(slot, app)) {
-          placed = assignToSlot(slot, app);
-          break;
-        }
-      }
-      if (placed) break;
-    }
-    if (!placed) {
-      for (const slot of mutableSlots) {
-        if (canFit(slot, app)) {
-          placed = assignToSlot(slot, app);
-          break;
-        }
-      }
-    }
+    const placed = findMatchingSlot(app, mutableSlots, byDistrict);
     if (placed) reallocated.push(placed);
     else unallocated.push(app.candidateId);
   }

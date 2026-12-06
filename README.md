@@ -13,8 +13,8 @@ An event-driven, fault-tolerant exam lifecycle platform built with **Node.js, Ex
   - `results-service` (`:3004`) — Redis-cached CQRS read models + read-replica pool support, clock-gated publication, numbered revisions & marks diffs, event-sourced merit rebuild, `FOR UPDATE SKIP LOCKED` HMAC-signed department webhooks, live microservice `/api/system/telemetry`, cryptographic-only `/api/qr/verify`
   - `notification-service` (`:3005`) — Contact sync, targeted/broadcast SMS outbox dispatch (`POST /api/notifications/send`, `POST /api/notifications/:candidateId/test-sms`), recent SMS logs, and channel-deduplicated notification ledger
 - **5 Independent Worker Pools**: `allocation-worker` (chunked `UNNEST` batch writes), `admit-card-worker` (priority 1–10 queue, generates A4 PDFs with scannable ISO-18004 QR codes embedding signed HMAC tokens stored in MinIO), `scan-ingestion-worker`, `scoring-worker`, `notification-worker` (pluggable `SMS_PROVIDER_MODE=simulator|twilio|webhook`, 100/s Redis SMS rate limiter + `FOR UPDATE SKIP LOCKED` silent-drop WhatsApp fallback) with **RabbitMQ `ConfirmChannel` + Durable DLX TTL Retry Queues**
-- **Hardened Nginx Gateway & Production Overlay**: Rate-limited `/api/auth` & `/api/`, gzip, security headers (`X-Content-Type-Options`, `X-Frame-Options`), plus [`docker-compose.prod.yml`](docker-compose.prod.yml) & [`infra/nginx/nginx.prod.conf`](infra/nginx/nginx.prod.conf) (TLS 1.3, disabled `/sim/` & clock override, fail-fast secret checks)
-- **Responsive React + Vite UI** (`:8080`): Credentialed Sign-In/Registration modal + Quick Switcher, guided Candidate Portal, Controller/Admin Console with Live Telemetry & dynamic OMR Hub/Answer Key Builder, OMR & Objection Reviewer Panel, Live Camera/Image Cryptographic QR Verifier, and Simulator Fault Lab.
+- **Hardened Nginx Gateway, Cloudflare Edge Security & Production Overlay**: Rate-limited `/api/auth` & `/api/`, gzip, `Content-Security-Policy`, `Permissions-Policy`, `CF-Connecting-IP`/`CF-Ray`/`CF-IPCountry` forwarding, Redis brute-force auth lockout (`429 Retry-After`), Cloudflare Turnstile bot verification (`siteverify` + `GET /api/auth/security-config`), importable WAF/Rate-Limit rules ([`infra/cloudflare/waf-rules.json`](infra/cloudflare/waf-rules.json)), plus [`docker-compose.prod.yml`](docker-compose.prod.yml) & [`infra/nginx/nginx.prod.conf`](infra/nginx/nginx.prod.conf) (TLS 1.3, disabled `/sim/` & clock override, fail-fast secret checks)
+- **Modern Full-Screen Split UI & Responsive Portal** (`:8080`, React + Vite + Tailwind CSS v4 + Lucide): Full-screen split **Auth Gateway** (`Sign In` / `New Candidate Registration` with Turnstile challenge, live centre stats, and public QR shortcut), sticky frosted top navbar with role switcher and floating bottom-right toasts, guided Candidate Portal, tabbed Controller/Admin Console (live telemetry, searchable roster/centres/merit, SMS Dispatch, Auth Audit Log), OMR Reviewer Panel, Live Camera/Image QR Verifier, and Simulator Fault Lab.
 
 ---
 
@@ -60,7 +60,7 @@ docker compose down -v
 
 ## Demo Logins (UI & API)
 
-Use the **Sign In** button or **Quick Switch** dropdown in the header (switching roles also authenticates cleanly via `POST /api/auth/login`), or register a new candidate via **Create Account & Submit Application** (`POST /api/auth/register`):
+Use the **Auth Gateway** on entry to sign in (`POST /api/auth/login`) or register a new candidate (`POST /api/auth/register`), verify any Admit Card QR without logging in, or open the **Evaluator / Staging Quick Sign-In** drawer:
 
 | Role | User ID | Demo Password | Purpose |
 |---|---|---|---|
@@ -80,6 +80,14 @@ In `NODE_ENV=production`:
 - Services fail startup immediately if default dev secrets are present.
 - `SEED_DEMO_USERS=false`, `ENABLE_CLOCK_OVERRIDE=false`, and `ALLOW_INTERNAL_WEBHOOKS=false` (blocking SSRF to internal/metadata IPs).
 - `/sim/` and `/metrics` public ingress are blocked at Nginx; TLS 1.2/1.3 and strict rate limits are enforced via `infra/nginx/nginx.prod.conf`.
+
+### Cloudflare Edge Security & Brute-Force Protection
+
+ParikshaHub integrates multi-layered application + Cloudflare edge security configured via `.env`:
+- **Cloudflare Turnstile**: Set `CLOUDFLARE_TURNSTILE_SITE_KEY` and `CLOUDFLARE_TURNSTILE_SECRET_KEY` (plus optional `REQUIRE_TURNSTILE=true`) to activate interactive bot protection on `POST /api/auth/login` and `POST /api/auth/register`. `GET /api/auth/security-config` tells the frontend whether Turnstile is active and passes the site key dynamically.
+- **Redis Brute-Force Lockout**: `application-service` tracks failed login attempts by `(userId, CF-Connecting-IP)` via Redis (`AUTH_MAX_FAILED_ATTEMPTS=8`, `AUTH_LOCKOUT_WINDOW_SEC=300`) and enforces `HTTP 429 Too Many Requests` with `Retry-After`.
+- **Trusted CF Headers & Strict CSP**: Enable `TRUST_CLOUDFLARE_HEADERS=true` behind Cloudflare Tunnel/Proxy so `getClientIp()` trusts `CF-Connecting-IP` for audit logs and rate limits; Nginx enforces `Content-Security-Policy` allowing `'self'`, Google Fonts, and `https://challenges.cloudflare.com`.
+- **Cloudflare WAF & Zone Rules**: Import [`infra/cloudflare/waf-rules.json`](infra/cloudflare/waf-rules.json) into your Cloudflare Dashboard for strict edge rate limits on `/api/auth/*`, `/api/qr/verify`, and `/api/results/*`, plus blocking `/sim/` at the edge.
 
 ---
 

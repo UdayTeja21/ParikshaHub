@@ -1,4 +1,5 @@
 export * from './config.js';
+export * from './cloudflare.js';
 export * from './correlation.js';
 export * from './logger.js';
 export * from './crypto.js';

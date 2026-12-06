@@ -1,0 +1,48 @@
+{
+  "description": "Cloudflare Edge WAF, Rate Limiting, and Zero-Trust Security Rules for ParikshaHub",
+  "recommendedZoneSettings": {
+    "ssl": "strict",
+    "always_use_https": "on",
+    "min_tls_version": "1.2",
+    "tls_1_3": "on",
+    "automatic_https_rewrites": "on",
+    "security_level": "medium",
+    "browser_check": "on",
+    "bot_fight_mode": true
+  },
+  "wafCustomRules": [
+    {
+      "name": "Block non-GET/HEAD on Public QR Verifier",
+      "expression": "(http.request.uri.path eq \"/api/qr/verify\" and not http.request.method in {\"GET\" \"HEAD\"})",
+      "action": "block"
+    },
+    {
+      "name": "Managed Challenge on Auth Brute-Force Bursts",
+      "expression": "(http.request.uri.path in {\"/api/auth/login\" \"/api/auth/register\"} and cf.threat_score > 15)",
+      "action": "managed_challenge"
+    },
+    {
+      "name": "Block Public Access to Simulator & Metrics",
+      "expression": "(starts_with(http.request.uri.path, \"/sim/\") or http.request.uri.path eq \"/metrics\")",
+      "action": "block"
+    }
+  ],
+  "rateLimitingRules": [
+    {
+      "name": "Auth Login & Registration Surge Shield",
+      "expression": "(http.request.uri.path in {\"/api/auth/login\" \"/api/auth/register\"})",
+      "requests_per_period": 20,
+      "period_seconds": 10,
+      "mitigation_timeout_seconds": 60,
+      "action": "managed_challenge"
+    },
+    {
+      "name": "Result Day Lookup Edge Cache & Flood Shield",
+      "expression": "(starts_with(http.request.uri.path, \"/api/results/\"))",
+      "requests_per_period": 120,
+      "period_seconds": 10,
+      "mitigation_timeout_seconds": 30,
+      "action": "block"
+    }
+  ]
+}

@@ -5,14 +5,21 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   assertProductionConfig,
+  checkAuthRateLimit,
+  clearFailedAuthAttempts,
   correlationMiddleware,
   createDbPool,
   createSafeErrorHandler,
+  getClientIp,
   getCorsOptions,
+  getTurnstileSiteKey,
   hashPassword,
+  isTurnstileEnabled,
   verifyPassword,
+  verifyTurnstileToken,
   Logger,
   issueToken,
+  recordFailedAuthAttempt,
   requireAuth,
   requireSecret,
   assertCandidateAccess,
@@ -69,6 +76,35 @@ app.get('/health', async (_req, res) => {
   }
 });
 
+async function recordAuthAudit(
+  userId: string,
+  role: string | null,
+  action: 'LOGIN_SUCCESS' | 'LOGIN_FAILED' | 'REGISTER_SUCCESS',
+  ipAddress: string | undefined,
+  detail: string,
+): Promise<void> {
+  try {
+    await pool.query(
+      `INSERT INTO auth_audit_logs (user_id, role, action, ip_address, detail) VALUES ($1, $2, $3, $4, $5)`,
+      [userId, role, action, ipAddress ?? null, detail],
+    );
+  } catch (err) {
+    logger.warn('Failed to persist auth audit log', { error: (err as Error).message });
+  }
+}
+
+// --- Cloudflare Turnstile & Security Posture Discovery ---
+app.get('/api/auth/security-config', (req, res) => {
+  res.json({
+    turnstileEnabled: isTurnstileEnabled(),
+    turnstileSiteKey: getTurnstileSiteKey() || null,
+    bruteForceProtection: true,
+    cfRay: req.header('cf-ray') ?? null,
+    cfCountry: req.header('cf-ipcountry') ?? null,
+    clientIp: getClientIp(req),
+  });
+});
+
 // --- Credentialed Auth & Candidate Self-Registration ---
 const RegisterSchema = z.object({
   candidateId: z
@@ -78,6 +114,7 @@ const RegisterSchema = z.object({
     .regex(/^[A-Za-z0-9_-]+$/, 'Candidate ID may only contain letters, numbers, - and _'),
   name: z.string().min(2).max(120),
   password: z.string().min(6).max(128),
+  turnstileToken: z.string().optional(),
 });
 
 app.post('/api/auth/register', async (req, res) => {
@@ -86,7 +123,16 @@ app.post('/api/auth/register', async (req, res) => {
     res.status(400).json({ error: parsed.error.flatten() });
     return;
   }
-  const { candidateId, name, password } = parsed.data;
+  const { candidateId, name, password, turnstileToken } = parsed.data;
+  const clientIp = getClientIp(req);
+
+  const cfCheck = await verifyTurnstileToken(turnstileToken, clientIp);
+  if (!cfCheck.ok) {
+    await recordAuthAudit(candidateId, 'candidate', 'LOGIN_FAILED', clientIp, `Turnstile rejected: ${(cfCheck.errorCodes ?? []).join(',')}`);
+    res.status(403).json({ error: 'Cloudflare Turnstile verification failed. Complete the security check and retry.' });
+    return;
+  }
+
   const passwordHash = hashPassword(password);
 
   try {
@@ -101,6 +147,9 @@ app.post('/api/auth/register', async (req, res) => {
        VALUES ($1, 'candidate', $2, NULL, $3)`,
       [candidateId, name, passwordHash],
     );
+
+    await recordAuthAudit(candidateId, 'candidate', 'REGISTER_SUCCESS', clientIp, `Registered account ${name}`);
+    logger.info('New candidate registered', { candidateId, ip: clientIp });
 
     const token = issueToken({ sub: candidateId, role: 'candidate', name });
     res.status(201).json({
@@ -117,6 +166,7 @@ const LoginSchema = z.object({
   userId: z.string().min(1),
   password: z.string().min(1),
   role: z.enum(['candidate', 'admin', 'reviewer', 'department', 'service']).optional(),
+  turnstileToken: z.string().optional(),
 });
 
 app.post('/api/auth/login', async (req, res) => {
@@ -125,7 +175,23 @@ app.post('/api/auth/login', async (req, res) => {
     res.status(400).json({ error: 'Provide both userId and password' });
     return;
   }
-  const { userId, password, role: requestedRole } = parsed.data;
+  const { userId, password, role: requestedRole, turnstileToken } = parsed.data;
+  const clientIp = getClientIp(req);
+
+  const rl = await checkAuthRateLimit(redis, clientIp, userId);
+  if (rl.blocked) {
+    await recordAuthAudit(userId, requestedRole ?? null, 'LOGIN_FAILED', clientIp, `Rate limited (${rl.retryAfterSec}s)`);
+    res.setHeader('Retry-After', String(rl.retryAfterSec));
+    res.status(429).json({ error: `Too many failed attempts. Retry in ${rl.retryAfterSec}s.` });
+    return;
+  }
+
+  const cfCheck = await verifyTurnstileToken(turnstileToken, clientIp);
+  if (!cfCheck.ok) {
+    await recordAuthAudit(userId, requestedRole ?? null, 'LOGIN_FAILED', clientIp, `Turnstile rejected: ${(cfCheck.errorCodes ?? []).join(',')}`);
+    res.status(403).json({ error: 'Cloudflare Turnstile verification failed. Complete the security check and retry.' });
+    return;
+  }
 
   try {
     const { rows } = await pool.query<{
@@ -137,18 +203,29 @@ app.post('/api/auth/login', async (req, res) => {
     }>('SELECT user_id, role, name, department_id, password_hash FROM users WHERE user_id = $1', [userId]);
 
     if (rows.length === 0) {
+      await recordFailedAuthAttempt(redis, clientIp, userId);
+      await recordAuthAudit(userId, requestedRole ?? null, 'LOGIN_FAILED', clientIp, 'Unknown userId');
+      logger.warn('Failed login attempt: unknown userId', { userId, ip: clientIp });
       res.status(401).json({ error: 'Invalid user ID or password' });
       return;
     }
     const user = rows[0];
     if (!verifyPassword(password, user.password_hash)) {
+      await recordFailedAuthAttempt(redis, clientIp, userId);
+      await recordAuthAudit(userId, user.role, 'LOGIN_FAILED', clientIp, 'Password mismatch');
+      logger.warn('Failed login attempt: invalid password', { userId, role: user.role, ip: clientIp });
       res.status(401).json({ error: 'Invalid user ID or password' });
       return;
     }
     if (requestedRole && requestedRole !== user.role) {
+      await recordAuthAudit(userId, user.role, 'LOGIN_FAILED', clientIp, `Role mismatch (requested ${requestedRole})`);
       res.status(403).json({ error: `Account '${userId}' does not hold role '${requestedRole}'` });
       return;
     }
+
+    await clearFailedAuthAttempts(redis, clientIp, userId);
+    await recordAuthAudit(user.user_id, user.role, 'LOGIN_SUCCESS', clientIp, 'Authenticated via password');
+    logger.info('User signed in', { userId: user.user_id, role: user.role, ip: clientIp });
 
     const token = issueToken({
       sub: user.user_id,
@@ -169,6 +246,16 @@ app.post('/api/auth/login', async (req, res) => {
     logger.error('Login error', { error: (err as Error).message });
     res.status(500).json({ error: 'Authentication service error' });
   }
+});
+
+app.get('/api/auth/audit', requireAuth('admin'), async (_req, res) => {
+  const { rows } = await pool.query(
+    `SELECT id, user_id, role, action, ip_address, detail, created_at
+     FROM auth_audit_logs
+     ORDER BY created_at DESC
+     LIMIT 60`,
+  );
+  res.json({ events: rows });
 });
 
 function detectImageMeta(buf: Buffer): { ext: string; mime: string; valid: boolean } {

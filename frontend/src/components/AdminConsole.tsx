@@ -1,17 +1,21 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { Search } from 'lucide-react';
 import { apiFetch, StatusBadge, type AuthState, type QuestionKeyDraft, type SystemTelemetry } from '../types';
 
 interface AdminConsoleProps {
   auth: AuthState | null;
   centres: Array<Record<string, any>>;
+  applications?: Array<Record<string, any>>;
   allocations: Array<Record<string, any>>;
   publishedKeys: Array<Record<string, any>>;
   notifStats: Record<string, any> | null;
   scoringStatus: Record<string, any> | null;
   meritEntries: Array<Record<string, any>>;
+  departments?: Array<Record<string, any>>;
   deptDeliveries: Array<Record<string, any>>;
   telemetry?: SystemTelemetry | null;
   smsLogs?: Record<string, any> | null;
+  authAudit?: Array<Record<string, any>>;
   onSwitchToAdmin: () => Promise<void>;
   onRefresh: () => Promise<void>;
   onClockRefresh: () => Promise<void>;
@@ -35,14 +39,17 @@ const DEFAULT_OMR: Record<string, string> = {
 export function AdminConsole({
   auth,
   centres,
+  applications = [],
   allocations,
   publishedKeys,
   notifStats,
   scoringStatus,
   meritEntries,
+  departments = [],
   deptDeliveries,
   telemetry,
   smsLogs,
+  authAudit = [],
   onSwitchToAdmin,
   onRefresh,
   onClockRefresh,
@@ -50,8 +57,12 @@ export function AdminConsole({
   showError,
 }: AdminConsoleProps) {
   const [districtFilter, setDistrictFilter] = useState('ALL');
+  const [centreSearch, setCentreSearch] = useState('');
+  const [candSearch, setCandSearch] = useState('');
+  const [meritSearch, setMeritSearch] = useState('');
   const [clockInput, setClockInput] = useState('');
   const [allocRunInfo, setAllocRunInfo] = useState<Record<string, any> | null>(null);
+  const [adminSection, setAdminSection] = useState<'all' | 'ops' | 'omr' | 'data' | 'comms' | 'audit'>('all');
 
   // Dynamic Answer Key Builder state
   const [keyShift, setKeyShift] = useState('SHIFT-1');
@@ -72,7 +83,7 @@ export function AdminConsole({
   const [pubAt, setPubAt] = useState('');
 
   // Dynamic SMS Dispatch state
-  const [smsTargetCand, setSmsTargetCand] = useState('CAND-001');
+  const [smsTargetCand, setSmsTargetCand] = useState('');
   const [smsPhoneOverride, setSmsPhoneOverride] = useState('');
   const [smsTitle, setSmsTitle] = useState('Exam Centre & Reporting Reminder');
   const [smsMessage, setSmsMessage] = useState('Please carry your QR-verified E-Admit Card and original Photo ID 30 mins before shift start.');
@@ -81,15 +92,59 @@ export function AdminConsole({
   // Dynamic OMR Hub & Offline Attendance state
   const [scanCandId, setScanCandId] = useState('');
   const [scanShiftId, setScanShiftId] = useState('SHIFT-1');
-  const [scanCentreId, setScanCentreId] = useState('CTR-001');
+  const [scanCentreId, setScanCentreId] = useState('');
   const [omrBubbles, setOmrBubbles] = useState<Record<string, string>>(DEFAULT_OMR);
   const [scanUnreadable, setScanUnreadable] = useState(false);
   const [scanCorrupt, setScanCorrupt] = useState(false);
   const [attStatus, setAttStatus] = useState<'PRESENT' | 'ABSENT'>('PRESENT');
 
+  useEffect(() => {
+    if (!scanCandId && allocations.length > 0) {
+      setScanCandId(String(allocations[0].candidate_id));
+      setScanShiftId(String(allocations[0].shift_id));
+      setScanCentreId(String(allocations[0].centre_id));
+    } else if (!scanCentreId && centres.length > 0) {
+      setScanCentreId(String(centres[0].centre_id));
+    }
+    if (!smsTargetCand && applications.length > 0) {
+      setSmsTargetCand(String(applications[0].candidate_id));
+    }
+  }, [allocations, centres, applications]);
+
   const isAdmin = auth?.role === 'admin';
-  const filteredCentres =
-    districtFilter === 'ALL' ? centres : centres.filter((c) => c.district_id === districtFilter);
+  const filteredCentres = centres.filter((c) => {
+    if (districtFilter !== 'ALL' && c.district_id !== districtFilter) return false;
+    if (centreSearch.trim()) {
+      const q = centreSearch.trim().toLowerCase();
+      return (
+        String(c.centre_id).toLowerCase().includes(q) ||
+        String(c.centre_name).toLowerCase().includes(q) ||
+        String(c.district_id).toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
+
+  const filteredApplications = applications.filter((a) => {
+    if (!candSearch.trim()) return true;
+    const q = candSearch.trim().toLowerCase();
+    return (
+      String(a.candidate_id).toLowerCase().includes(q) ||
+      String(a.name).toLowerCase().includes(q) ||
+      String(a.phone).toLowerCase().includes(q) ||
+      String(a.email).toLowerCase().includes(q)
+    );
+  });
+
+  const filteredMerit = meritEntries.filter((m) => {
+    if (!meritSearch.trim()) return true;
+    const q = meritSearch.trim().toLowerCase();
+    return (
+      String(m.candidate_id).toLowerCase().includes(q) ||
+      String(m.post_code ?? '').toLowerCase().includes(q) ||
+      String(m.department_id ?? '').toLowerCase().includes(q)
+    );
+  });
 
   const sheetCounts: Array<{ status: string; count: number }> = scoringStatus?.sheetCounts ?? [];
 
@@ -165,8 +220,35 @@ export function AdminConsole({
         </div>
       </div>
 
+      {/* Section Switcher Bar */}
+      <div className="flex flex-wrap items-center gap-1.5 bg-white p-1.5 rounded-xl border border-slate-200/90 shadow-xs">
+        {(
+          [
+            ['all', 'All Modules'],
+            ['ops', 'Operations'],
+            ['omr', 'OMR & Keys'],
+            ['data', 'Candidates & Centres'],
+            ['comms', 'SMS & Webhooks'],
+            ['audit', 'Telemetry & Audit'],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setAdminSection(id)}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+              adminSection === id
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
       {/* Live Microservice Telemetry & Readiness */}
-      {isAdmin && telemetry && (
+      {isAdmin && telemetry && (adminSection === 'all' || adminSection === 'audit') && (
         <div className="card">
           <div className="card-title">
             <span>Live Microservice Health & Pool Telemetry</span>
@@ -209,15 +291,16 @@ export function AdminConsole({
       )}
 
       {/* Controller Operations */}
-      <div className="card">
-        <div className="card-title">
-          <span>Controller of Examinations — Operations & System Clock</span>
-          {!isAdmin && (
-            <button className="btn btn-primary" onClick={() => void onSwitchToAdmin()}>
-              Switch to Admin Role to Execute Actions
-            </button>
-          )}
-        </div>
+      {(adminSection === 'all' || adminSection === 'ops') && (
+        <div className="card">
+          <div className="card-title">
+            <span>Controller of Examinations — Operations & System Clock</span>
+            {!isAdmin && (
+              <button className="btn btn-primary" onClick={() => void onSwitchToAdmin()}>
+                Switch to Admin Role to Execute Actions
+              </button>
+            )}
+          </div>
 
         {isAdmin ? (
           <>
@@ -331,10 +414,11 @@ export function AdminConsole({
             Signed in as <strong>{auth?.userId} ({auth?.role})</strong> — read-only Merit List & Centres view.
           </p>
         )}
-      </div>
+        </div>
+      )}
 
       {/* Dynamic OMR Scanning Hub & Offline Attendance */}
-      {isAdmin && (
+      {isAdmin && (adminSection === 'all' || adminSection === 'omr') && (
         <div className="card">
           <h3 className="card-title">OMR Scanning Hub & Offline Centre Attendance</h3>
           <p className="card-subtitle">
@@ -512,7 +596,7 @@ export function AdminConsole({
       )}
 
       {/* Dynamic Answer Key Builder + Scoring & Publication */}
-      {isAdmin && (
+      {isAdmin && (adminSection === 'all' || adminSection === 'omr') && (
         <div className="card">
           <h3 className="card-title">Dynamic Answer Key Builder, Scoring & Publication</h3>
           <p className="card-subtitle">
@@ -725,27 +809,40 @@ export function AdminConsole({
         </div>
       )}
 
-      {/* Centres & Merit Tables */}
-      <div className="grid-2">
-        <div className="card">
+      {/* Centres & Merit Tables (with real-time search filters) */}
+      {(adminSection === 'all' || adminSection === 'data') && (
+        <div className="grid-2">
+          <div className="card">
           <div className="card-title">
             <span>Exam Centres ({filteredCentres.length})</span>
-            <select
-              value={districtFilter}
-              onChange={(e) => setDistrictFilter(e.target.value)}
-              style={{ width: 'auto', minWidth: 130 }}
-            >
-              <option value="ALL">All Districts</option>
-              {Array.from({ length: 30 }, (_, i) => `DIST-${String(i + 1).padStart(2, '0')}`).map((d) => (
-                <option key={d} value={d}>{d}</option>
-              ))}
-            </select>
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  value={centreSearch}
+                  onChange={(e) => setCentreSearch(e.target.value)}
+                  placeholder="Search centre or district..."
+                  style={{ minHeight: 34, paddingLeft: 28, width: 170 }}
+                />
+              </div>
+              <select
+                value={districtFilter}
+                onChange={(e) => setDistrictFilter(e.target.value)}
+                style={{ width: 'auto', minWidth: 120, minHeight: 34 }}
+              >
+                <option value="ALL">All Districts</option>
+                {Array.from({ length: 30 }, (_, i) => `DIST-${String(i + 1).padStart(2, '0')}`).map((d) => (
+                  <option key={d} value={d}>{d}</option>
+                ))}
+              </select>
+            </div>
           </div>
           <div className="table-wrap" style={{ maxHeight: 340, overflowY: 'auto' }}>
             <table>
               <thead>
                 <tr>
                   <th>Centre</th>
+                  <th>Institution</th>
                   <th>Shift</th>
                   <th>Occupied</th>
                   <th>Status</th>
@@ -753,9 +850,10 @@ export function AdminConsole({
                 </tr>
               </thead>
               <tbody>
-                {filteredCentres.slice(0, 30).map((c) => (
+                {filteredCentres.slice(0, 40).map((c) => (
                   <tr key={`${c.centre_id}-${c.shift_id}`}>
-                    <td>{c.centre_id} ({c.district_id})</td>
+                    <td><code>{c.centre_id}</code> ({c.district_id})</td>
+                    <td style={{ maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis' }}>{c.centre_name}</td>
                     <td>{c.shift_id}</td>
                     <td>{c.occupied}/{c.total_capacity} (GF {c.ground_floor_occupied}/{c.ground_floor_capacity})</td>
                     <td><StatusBadge value={c.is_cancelled ? 'CANCELLED' : 'ACTIVE'} /></td>
@@ -792,7 +890,18 @@ export function AdminConsole({
         </div>
 
         <div className="card">
-          <h3 className="card-title">Merit List ({meritEntries.length})</h3>
+          <div className="card-title">
+            <span>Merit List ({filteredMerit.length})</span>
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                value={meritSearch}
+                onChange={(e) => setMeritSearch(e.target.value)}
+                placeholder="Search candidate or dept..."
+                style={{ minHeight: 34, paddingLeft: 28, width: 180 }}
+              />
+            </div>
+          </div>
           <div className="table-wrap" style={{ maxHeight: 340, overflowY: 'auto' }}>
             <table>
               <thead>
@@ -805,26 +914,111 @@ export function AdminConsole({
                 </tr>
               </thead>
               <tbody>
-                {meritEntries.slice(0, 30).map((m) => (
+                {filteredMerit.slice(0, 40).map((m) => (
                   <tr key={`${m.revision_number}-${m.candidate_id}`}>
                     <td>#{m.rank}</td>
-                    <td>{m.candidate_id}</td>
+                    <td><strong>{m.candidate_id}</strong></td>
                     <td>{m.normalised_score}</td>
                     <td>{m.post_code ?? '-'}</td>
                     <td><StatusBadge value={m.selection_status} /></td>
                   </tr>
                 ))}
-                {meritEntries.length === 0 && (
-                  <tr><td colSpan={5} style={{ color: 'var(--muted)' }}>No merit entries published yet.</td></tr>
+                {filteredMerit.length === 0 && (
+                  <tr><td colSpan={5} style={{ color: 'var(--muted)' }}>No merit entries match or published yet.</td></tr>
                 )}
               </tbody>
             </table>
           </div>
         </div>
-      </div>
+        </div>
+      )}
+
+      {/* Live Registered Candidates & Recruiting Departments */}
+      {isAdmin && (adminSection === 'all' || adminSection === 'data') && (
+        <div className="grid-2">
+          <div className="card">
+            <div className="card-title">
+              <span>Live Registered Candidates ({filteredApplications.length})</span>
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  value={candSearch}
+                  onChange={(e) => setCandSearch(e.target.value)}
+                  placeholder="Search ID, name, phone..."
+                  style={{ minHeight: 34, paddingLeft: 28, width: 185 }}
+                />
+              </div>
+            </div>
+            <div className="table-wrap" style={{ maxHeight: 300, overflowY: 'auto' }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Candidate</th>
+                    <th>Name</th>
+                    <th>Mobile</th>
+                    <th>Fee</th>
+                    <th>Photo</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredApplications.slice(0, 50).map((a) => (
+                    <tr key={a.candidate_id}>
+                      <td><code>{a.candidate_id}</code></td>
+                      <td>{a.name}</td>
+                      <td>{a.phone}</td>
+                      <td><StatusBadge value={a.fee_status} /></td>
+                      <td>v{a.photo_version ?? 1}</td>
+                      <td>
+                        <button
+                          className="btn"
+                          style={{ minHeight: 26, padding: '2px 8px', fontSize: '0.74rem' }}
+                          onClick={() => handleSelectCandidateForScan(a.candidate_id)}
+                        >
+                          Use in OMR
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {filteredApplications.length === 0 && (
+                    <tr><td colSpan={6} style={{ color: 'var(--muted)' }}>No matching candidate applications found.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="card">
+            <h3 className="card-title">Recruiting Departments &amp; Posts ({departments.length})</h3>
+            <div className="table-wrap" style={{ maxHeight: 300, overflowY: 'auto' }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Dept ID</th>
+                    <th>Department Name</th>
+                    <th>Sanctioned Posts</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {departments.map((d) => (
+                    <tr key={d.department_id}>
+                      <td><code>{d.department_id}</code></td>
+                      <td>{d.department_name}</td>
+                      <td><strong>{d.posts_count}</strong></td>
+                    </tr>
+                  ))}
+                  {departments.length === 0 && (
+                    <tr><td colSpan={3} style={{ color: 'var(--muted)' }}>No departments seeded yet.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Department Webhook Deliveries */}
-      {deptDeliveries.length > 0 && (
+      {deptDeliveries.length > 0 && (adminSection === 'all' || adminSection === 'comms') && (
         <div className="card">
           <h3 className="card-title">Department Signed Webhook Deliveries ({deptDeliveries.length})</h3>
           <div className="table-wrap" style={{ maxHeight: 260, overflowY: 'auto' }}>
@@ -857,7 +1051,7 @@ export function AdminConsole({
       )}
 
       {/* SMS & WhatsApp Dispatch Center */}
-      {isAdmin && (
+      {isAdmin && (adminSection === 'all' || adminSection === 'comms') && (
         <div className="card">
           <div className="card-title">
             <span>SMS &amp; WhatsApp Notification Dispatch Center</span>
@@ -976,6 +1170,50 @@ export function AdminConsole({
               </table>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Security & Authentication Audit Log */}
+      {isAdmin && (adminSection === 'all' || adminSection === 'audit') && (
+        <div className="card">
+          <div className="card-title">
+            <span>Security &amp; Authentication Audit Log ({authAudit.length})</span>
+            <button className="btn" style={{ minHeight: 28, padding: '2px 10px', fontSize: '0.76rem' }} onClick={() => void onRefresh()}>
+              Refresh Audit
+            </button>
+          </div>
+          <div className="table-wrap" style={{ maxHeight: 250, overflowY: 'auto' }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>User ID</th>
+                  <th>Role</th>
+                  <th>Event</th>
+                  <th>IP</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody>
+                {authAudit.map((ev) => (
+                  <tr key={ev.id}>
+                    <td className="text-xs text-slate-500">{new Date(ev.created_at).toLocaleString()}</td>
+                    <td><code>{ev.user_id}</code></td>
+                    <td>{ev.role ?? '-'}</td>
+                    <td>
+                      <StatusBadge value={ev.action === 'LOGIN_FAILED' ? 'FAILED' : 'VALID'} />{' '}
+                      <span className="text-xs font-medium">{ev.action}</span>
+                    </td>
+                    <td className="text-xs">{ev.ip_address ?? '-'}</td>
+                    <td className="text-xs text-slate-600">{ev.detail}</td>
+                  </tr>
+                ))}
+                {authAudit.length === 0 && (
+                  <tr><td colSpan={6} style={{ color: 'var(--muted)' }}>No authentication audit events recorded yet.</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </section>

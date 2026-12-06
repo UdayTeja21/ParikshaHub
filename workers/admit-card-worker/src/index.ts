@@ -1,5 +1,5 @@
 import { Redis } from 'ioredis';
-import { deflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 import QRCode from 'qrcode';
 import {
   assertProductionConfig,
@@ -85,6 +85,199 @@ function buildQrXObjectStream(qrContent: string): {
   return { width, height, compressed: deflateSync(raw) };
 }
 
+interface PdfImageStream {
+  width: number;
+  height: number;
+  colorSpace: '/DeviceRGB' | '/DeviceGray' | '/DeviceCMYK';
+  filter: '/DCTDecode' | '/FlateDecode';
+  decode?: string;
+  data: Buffer;
+}
+
+function parseJpegForPdf(buf: Buffer): PdfImageStream | null {
+  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let pos = 2;
+  while (pos + 1 < buf.length) {
+    while (pos < buf.length && buf[pos] === 0xff) pos++;
+    if (pos >= buf.length) break;
+    const marker = buf[pos++];
+    if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+    if (pos + 2 > buf.length) break;
+    const segLen = buf.readUInt16BE(pos);
+    if (segLen < 2 || pos + segLen > buf.length) break;
+    const isSof =
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf);
+    if (isSof && segLen >= 8) {
+      const bits = buf[pos + 2];
+      const height = buf.readUInt16BE(pos + 3);
+      const width = buf.readUInt16BE(pos + 5);
+      const components = buf[pos + 7];
+      if (bits !== 8 || width <= 0 || height <= 0) return null;
+      if (components === 3) {
+        return { width, height, colorSpace: '/DeviceRGB', filter: '/DCTDecode', data: buf };
+      }
+      if (components === 1) {
+        return { width, height, colorSpace: '/DeviceGray', filter: '/DCTDecode', data: buf };
+      }
+      if (components === 4) {
+        return {
+          width,
+          height,
+          colorSpace: '/DeviceCMYK',
+          filter: '/DCTDecode',
+          decode: '[1 0 1 0 1 0 1 0]',
+          data: buf,
+        };
+      }
+      return null;
+    }
+    pos += segLen;
+  }
+  return null;
+}
+
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function parsePngForPdf(buf: Buffer): PdfImageStream | null {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (buf.length < 33 || !buf.subarray(0, 8).equals(sig)) return null;
+
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  let palette: Buffer | null = null;
+  const idatChunks: Buffer[] = [];
+
+  let pos = 8;
+  while (pos + 12 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString('ascii', pos + 4, pos + 8);
+    const dataStart = pos + 8;
+    const dataEnd = dataStart + len;
+    if (dataEnd + 4 > buf.length) break;
+    const chunk = buf.subarray(dataStart, dataEnd);
+    if (type === 'IHDR' && len >= 13) {
+      width = chunk.readUInt32BE(0);
+      height = chunk.readUInt32BE(4);
+      bitDepth = chunk[8];
+      colorType = chunk[9];
+      interlace = chunk[12];
+    } else if (type === 'PLTE') {
+      palette = chunk;
+    } else if (type === 'IDAT') {
+      idatChunks.push(chunk);
+    } else if (type === 'IEND') {
+      break;
+    }
+    pos = dataEnd + 4;
+  }
+
+  if (width <= 0 || height <= 0 || bitDepth !== 8 || interlace !== 0 || idatChunks.length === 0) {
+    return null;
+  }
+
+  const channelsMap: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
+  const channels = channelsMap[colorType];
+  if (!channels) return null;
+  if (colorType === 3 && !palette) return null;
+
+  const inflated = inflateSync(Buffer.concat(idatChunks));
+  const rowBytes = width * channels;
+  if (inflated.length < height * (rowBytes + 1)) return null;
+
+  const recon = Buffer.alloc(height * rowBytes);
+  for (let y = 0; y < height; y++) {
+    const filterType = inflated[y * (rowBytes + 1)];
+    const srcOffset = y * (rowBytes + 1) + 1;
+    const dstOffset = y * rowBytes;
+    const prevOffset = (y - 1) * rowBytes;
+
+    for (let x = 0; x < rowBytes; x++) {
+      const rawByte = inflated[srcOffset + x];
+      const a = x >= channels ? recon[dstOffset + x - channels] : 0;
+      const b = y > 0 ? recon[prevOffset + x] : 0;
+      const c = y > 0 && x >= channels ? recon[prevOffset + x - channels] : 0;
+
+      let val = rawByte;
+      if (filterType === 1) val = (rawByte + a) & 0xff;
+      else if (filterType === 2) val = (rawByte + b) & 0xff;
+      else if (filterType === 3) val = (rawByte + ((a + b) >> 1)) & 0xff;
+      else if (filterType === 4) val = (rawByte + paethPredictor(a, b, c)) & 0xff;
+      recon[dstOffset + x] = val;
+    }
+  }
+
+  if (colorType === 0) {
+    return { width, height, colorSpace: '/DeviceGray', filter: '/FlateDecode', data: deflateSync(recon) };
+  }
+  if (colorType === 2) {
+    return { width, height, colorSpace: '/DeviceRGB', filter: '/FlateDecode', data: deflateSync(recon) };
+  }
+
+  const rgb = Buffer.alloc(width * height * 3);
+  if (colorType === 3 && palette) {
+    for (let i = 0; i < width * height; i++) {
+      const idx = recon[i] * 3;
+      rgb[i * 3] = idx + 2 < palette.length ? palette[idx] : 255;
+      rgb[i * 3 + 1] = idx + 2 < palette.length ? palette[idx + 1] : 255;
+      rgb[i * 3 + 2] = idx + 2 < palette.length ? palette[idx + 2] : 255;
+    }
+  } else if (colorType === 4) {
+    for (let i = 0; i < width * height; i++) {
+      const g = recon[i * 2];
+      const alpha = recon[i * 2 + 1];
+      const blended = Math.round((g * alpha + 255 * (255 - alpha)) / 255);
+      rgb[i * 3] = blended;
+      rgb[i * 3 + 1] = blended;
+      rgb[i * 3 + 2] = blended;
+    }
+  } else if (colorType === 6) {
+    for (let i = 0; i < width * height; i++) {
+      const r = recon[i * 4];
+      const g = recon[i * 4 + 1];
+      const b = recon[i * 4 + 2];
+      const alpha = recon[i * 4 + 3];
+      rgb[i * 3] = Math.round((r * alpha + 255 * (255 - alpha)) / 255);
+      rgb[i * 3 + 1] = Math.round((g * alpha + 255 * (255 - alpha)) / 255);
+      rgb[i * 3 + 2] = Math.round((b * alpha + 255 * (255 - alpha)) / 255);
+    }
+  }
+
+  return { width, height, colorSpace: '/DeviceRGB', filter: '/FlateDecode', data: deflateSync(rgb) };
+}
+
+async function loadCandidatePhotoForPdf(photoObjectKey: string): Promise<PdfImageStream | null> {
+  if (!photoObjectKey) return null;
+  try {
+    const buf = await s3.getObject(photoObjectKey);
+    const jpeg = parseJpegForPdf(buf);
+    if (jpeg) return jpeg;
+    const png = parsePngForPdf(buf);
+    if (png) return png;
+    return null;
+  } catch (err) {
+    logger.warn('Could not load candidate photo from S3 for PDF; falling back to placeholder', {
+      photoObjectKey,
+      error: (err as Error).message,
+    });
+    return null;
+  }
+}
+
 /**
  * Generates an official, A4 vector Government E-Admit Card PDF 1.4 buffer
  * with header banner, structured candidate table, portrait photo frame,
@@ -104,6 +297,7 @@ function buildAdmitCardPdf(card: {
   groundFloor: boolean;
   scribeAssigned: boolean;
   photoObjectKey: string;
+  photoImage?: PdfImageStream | null;
   issuedAt: string;
   qrToken: string;
   urgent?: boolean;
@@ -180,13 +374,28 @@ function buildAdmitCardPdf(card: {
   const ph = 156;
   ops.push(`0.97 0.98 0.99 rg ${px} ${py} ${pw} ${ph} re f`);
   ops.push(`0.12 0.23 0.54 RG 1.1 w ${px} ${py} ${pw} ${ph} re S`);
-  // Portrait silhouette inside photo frame
-  ops.push(`0.84 0.89 0.96 rg ${px + 12} ${py + 32} 91 108 re f`);
-  ops.push(`0.55 0.65 0.82 rg ${px + 42} ${py + 96} 31 32 re f`); // head
-  ops.push(`0.42 0.54 0.75 rg ${px + 25} ${py + 40} 65 48 re f`); // shoulders
-  text('F2', 8.5, px + 28, py + 110, card.candidateId, '1 1 1');
-  text('F2', 7.5, px + 18, py + 18, 'VERIFIED PHOTO', '0.08 0.50 0.24');
-  text('F1', 6.8, px + 14, py + 8, card.photoObjectKey.slice(-22), '0.35 0.42 0.52');
+  if (card.photoImage) {
+    const innerX = px + 6;
+    const innerY = py + 24;
+    const maxW = pw - 12;
+    const maxH = ph - 30;
+    const scale = Math.min(maxW / card.photoImage.width, maxH / card.photoImage.height);
+    const drawW = card.photoImage.width * scale;
+    const drawH = card.photoImage.height * scale;
+    const drawX = innerX + (maxW - drawW) / 2;
+    const drawY = innerY + (maxH - drawH) / 2;
+    ops.push(`1 1 1 rg ${innerX} ${innerY} ${maxW} ${maxH} re f`);
+    ops.push(`q ${drawW.toFixed(2)} 0 0 ${drawH.toFixed(2)} ${drawX.toFixed(2)} ${drawY.toFixed(2)} cm /Im2 Do Q`);
+    ops.push(`0.80 0.84 0.90 RG 0.6 w ${innerX} ${innerY} ${maxW} ${maxH} re S`);
+  } else {
+    // Portrait silhouette inside photo frame (default placeholder when SVG is used)
+    ops.push(`0.84 0.89 0.96 rg ${px + 12} ${py + 32} 91 108 re f`);
+    ops.push(`0.55 0.65 0.82 rg ${px + 42} ${py + 96} 31 32 re f`); // head
+    ops.push(`0.42 0.54 0.75 rg ${px + 25} ${py + 40} 65 48 re f`); // shoulders
+    text('F2', 8.5, px + 28, py + 110, card.candidateId, '1 1 1');
+  }
+  text('F2', 7.5, px + 18, py + 14, 'VERIFIED PHOTO', '0.08 0.50 0.24');
+  text('F1', 6.5, px + 14, py + 5, card.photoObjectKey.slice(-22), '0.35 0.42 0.52');
 
   // Section 2: Allotted Examination Centre Box
   const cy = 408;
@@ -266,7 +475,7 @@ function buildAdmitCardPdf(card: {
     Buffer.from('1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n', 'utf8'),
     Buffer.from('2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n', 'utf8'),
     Buffer.from(
-      '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> /XObject << /Im1 7 0 R >> >> >> endobj\n',
+      `3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> /XObject << /Im1 7 0 R ${card.photoImage ? '/Im2 8 0 R ' : ''}>> >> >> endobj\n`,
       'utf8',
     ),
     Buffer.concat([
@@ -285,6 +494,20 @@ function buildAdmitCardPdf(card: {
       Buffer.from('\nendstream endobj\n', 'utf8'),
     ]),
   ];
+
+  if (card.photoImage) {
+    const p = card.photoImage;
+    objects.push(
+      Buffer.concat([
+        Buffer.from(
+          `8 0 obj << /Type /XObject /Subtype /Image /Width ${p.width} /Height ${p.height} /ColorSpace ${p.colorSpace} /BitsPerComponent 8 ${p.decode ? `/Decode ${p.decode} ` : ''}/Filter ${p.filter} /Length ${p.data.length} >> stream\n`,
+          'utf8',
+        ),
+        p.data,
+        Buffer.from('\nendstream endobj\n', 'utf8'),
+      ]),
+    );
+  }
 
   const chunks: Buffer[] = [Buffer.from('%PDF-1.4\n', 'utf8')];
   let cursor = chunks[0].length;
@@ -346,6 +569,7 @@ async function processAdmitCardJob(payload: AdmitCardJobPayload, eventId: string
   }
 
   const pdfKey = `admit-cards/${payload.candidateId}/v${payload.cardVersion}.pdf`;
+  const photoImage = await loadCandidatePhotoForPdf(payload.photoObjectKey);
   const pdfBuf = buildAdmitCardPdf({
     candidateId: payload.candidateId,
     candidateName: candidateName ?? payload.candidateId,
@@ -360,6 +584,7 @@ async function processAdmitCardJob(payload: AdmitCardJobPayload, eventId: string
     groundFloor: Boolean(groundFloor),
     scribeAssigned: Boolean(scribeAssigned),
     photoObjectKey: payload.photoObjectKey,
+    photoImage,
     issuedAt: nowIso,
     qrToken,
     urgent: payload.urgent,

@@ -25,6 +25,10 @@ import {
   securityHeadersMiddleware,
   EXCHANGE_EVENTS,
   EXCHANGE_DLX,
+  allocateSingleApplicant,
+  type ApplicantForAllocation,
+  type CentreShiftSlot,
+  type SeatAssignment,
   type ApplicationSubmittedPayload,
   type FeePaidPayload,
   type PhotoUpdatedPayload,
@@ -370,6 +374,209 @@ app.post('/api/admit-cards/generate-bulk', requireAuth('admin', 'service'), asyn
     }
 
     res.status(202).json({ queued, totalAllocations });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    res.status(500).json({ error: (err as Error).message });
+  } finally {
+    client.release();
+  }
+});
+
+// Self-service / on-demand seat allocation + admit card issuance for a fee-settled candidate
+app.post('/api/allocations/:candidateId/issue-admit-card', requireAuth('candidate', 'admin', 'service'), async (req, res) => {
+  const { candidateId } = req.params;
+  if (!assertCandidateAccess(req, candidateId)) {
+    res.status(403).json({ error: 'Access denied' });
+    return;
+  }
+
+  const nowIso = await clock.nowIso();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(772026)');
+
+    const snapRes = await client.query('SELECT * FROM candidate_snapshots WHERE candidate_id = $1', [candidateId]);
+    if (snapRes.rowCount === 0) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ error: 'Candidate application is not synced yet. Please retry in a moment.' });
+      return;
+    }
+    const snap = snapRes.rows[0];
+    if (!snap.fee_settled) {
+      await client.query('ROLLBACK');
+      res.status(400).json({ error: 'Exam fee settlement or waiver is required before seat allocation and admit card issuance.' });
+      return;
+    }
+
+    let allocRow = (await client.query('SELECT * FROM allocations WHERE candidate_id = $1', [candidateId])).rows[0];
+    if (!allocRow) {
+      const { rows: centreRows } = await client.query('SELECT * FROM centres ORDER BY centre_id, shift_id');
+      const slots: CentreShiftSlot[] = centreRows.map((c) => ({
+        centreId: c.centre_id,
+        centreName: c.centre_name,
+        districtId: c.district_id,
+        shiftId: c.shift_id,
+        totalCapacity: Number(c.total_capacity),
+        groundFloorCapacity: Number(c.ground_floor_capacity),
+        scribeCapacity: Number(c.scribe_capacity),
+        isCancelled: Boolean(c.is_cancelled),
+      }));
+
+      const { rows: existingRows } = await client.query(
+        'SELECT candidate_id, application_id, centre_id, centre_name, district_id, shift_id, ground_floor, scribe_assigned, seat_number FROM allocations',
+      );
+      const existingAssignments: SeatAssignment[] = existingRows.map((r) => ({
+        candidateId: r.candidate_id,
+        applicationId: r.application_id,
+        centreId: r.centre_id,
+        centreName: r.centre_name,
+        districtId: r.district_id,
+        shiftId: r.shift_id,
+        groundFloor: Boolean(r.ground_floor),
+        scribeAssigned: Boolean(r.scribe_assigned),
+        seatNumber: Number(r.seat_number),
+      }));
+
+      const applicant: ApplicantForAllocation = {
+        applicationId: snap.application_id,
+        candidateId: snap.candidate_id,
+        districtPrefs: snap.district_prefs as [string, string, string],
+        needsGroundFloor: Boolean(snap.needs_ground_floor),
+        needsScribe: Boolean(snap.needs_scribe),
+        submittedAt: new Date(snap.submitted_at).toISOString(),
+      };
+
+      const placed = allocateSingleApplicant(applicant, existingAssignments, slots);
+      if (!placed) {
+        await client.query('ROLLBACK');
+        res.status(409).json({ error: 'No available seat capacity matching constraints across active centres.' });
+        return;
+      }
+
+      const seqRes = await client.query<{ max_seq: number }>(
+        `SELECT COALESCE(MAX(split_part(roll_number, '-', 2)::int), 0) AS max_seq
+         FROM allocations
+         WHERE roll_number ~ '^SRB26-[0-9]+$'`,
+      );
+      const nextRoll = `SRB26-${String(Number(seqRes.rows[0]?.max_seq ?? 0) + 1).padStart(6, '0')}`;
+
+      allocRow = (
+        await client.query(
+          `INSERT INTO allocations
+            (candidate_id, application_id, roll_number, centre_id, centre_name, district_id, shift_id, ground_floor, scribe_assigned, seat_number, allocation_version, allocated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,$11::timestamptz)
+           RETURNING *`,
+          [
+            placed.candidateId,
+            placed.applicationId,
+            nextRoll,
+            placed.centreId,
+            placed.centreName,
+            placed.districtId,
+            placed.shiftId,
+            placed.groundFloor,
+            placed.scribeAssigned,
+            placed.seatNumber,
+            nowIso,
+          ],
+        )
+      ).rows[0];
+
+      await insertOutboxEvent(client, {
+        routingKey: 'allocation.seat_assigned.v1',
+        eventType: 'allocation.seat_assigned',
+        version: 1,
+        producer: 'allocation-service',
+        occurredAt: nowIso,
+        payload: {
+          allocationRunId: `SELF-${candidateId}`,
+          candidateId: allocRow.candidate_id,
+          applicationId: allocRow.application_id,
+          rollNumber: allocRow.roll_number,
+          centreId: allocRow.centre_id,
+          centreName: allocRow.centre_name,
+          districtId: allocRow.district_id,
+          shiftId: allocRow.shift_id,
+          groundFloor: allocRow.ground_floor,
+          scribeAssigned: allocRow.scribe_assigned,
+          seatNumber: allocRow.seat_number,
+          allocationVersion: 1,
+          isReallocation: false,
+        },
+      });
+    }
+
+    const latestCard = (
+      await client.query(
+        'SELECT * FROM admit_cards WHERE candidate_id = $1 ORDER BY card_version DESC LIMIT 1',
+        [candidateId],
+      )
+    ).rows[0];
+
+    if (latestCard?.status === 'VALID' && latestCard.photo_object_key === snap.photo_object_key) {
+      await client.query('COMMIT');
+      res.json({ status: 'VALID', cardVersion: latestCard.card_version, allocation: allocRow, card: latestCard });
+      return;
+    }
+
+    if (latestCard?.status === 'QUEUED' && latestCard.photo_object_key === snap.photo_object_key) {
+      await client.query('COMMIT');
+      res.status(202).json({ status: 'QUEUED', cardVersion: latestCard.card_version, allocation: allocRow, card: latestCard });
+      return;
+    }
+
+    if (latestCard && (latestCard.status === 'VALID' || latestCard.status === 'QUEUED')) {
+      await client.query(
+        `UPDATE admit_cards SET status = 'INVALID', invalidation_reason = 'Superseded by updated candidate photo'
+         WHERE candidate_id = $1 AND card_version = $2`,
+        [candidateId, latestCard.card_version],
+      );
+    }
+
+    const nextV = latestCard ? Number(latestCard.card_version) + 1 : 1;
+    await client.query(
+      `INSERT INTO admit_cards (candidate_id, card_version, roll_number, centre_id, centre_name, shift_id, photo_object_key, status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'QUEUED')
+       ON CONFLICT (candidate_id, card_version) DO NOTHING`,
+      [
+        allocRow.candidate_id,
+        nextV,
+        allocRow.roll_number,
+        allocRow.centre_id,
+        allocRow.centre_name,
+        allocRow.shift_id,
+        snap.photo_object_key,
+      ],
+    );
+
+    await insertOutboxEvent(client, {
+      routingKey: 'admit_card.generate.urgent',
+      eventType: 'admit_card.generate.requested',
+      version: 1,
+      producer: 'allocation-service',
+      priority: 10,
+      occurredAt: nowIso,
+      payload: {
+        candidateId: allocRow.candidate_id,
+        candidateName: snap.name ?? allocRow.candidate_id,
+        dob: snap.dob ?? '',
+        rollNumber: allocRow.roll_number,
+        cardVersion: nextV,
+        centreId: allocRow.centre_id,
+        centreName: allocRow.centre_name,
+        districtId: allocRow.district_id,
+        shiftId: allocRow.shift_id,
+        seatNumber: allocRow.seat_number,
+        groundFloor: allocRow.ground_floor,
+        scribeAssigned: allocRow.scribe_assigned,
+        photoObjectKey: snap.photo_object_key,
+        urgent: true,
+      },
+    });
+
+    await client.query('COMMIT');
+    res.status(202).json({ status: 'QUEUED', cardVersion: nextV, allocation: allocRow });
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     res.status(500).json({ error: (err as Error).message });
