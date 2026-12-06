@@ -644,8 +644,20 @@ async function processAdmitCardJob(payload: AdmitCardJobPayload, eventId: string
           candidateId: payload.candidateId,
           eventType: payload.cardVersion > 1 ? 'ADMIT_CARD_REISSUED' : 'ADMIT_CARD_READY',
           revision: payload.cardVersion,
-          title: payload.cardVersion > 1 ? 'Admit Card Reissued' : 'Admit Card Ready',
-          message: `Admit Card v${payload.cardVersion} ready for ${payload.rollNumber} at ${payload.centreName} (${payload.shiftId}).`,
+          title: payload.cardVersion > 1 ? 'Admit Card Reissued (PDF Attached)' : 'E-Admit Card Ready (PDF Attached)',
+          message: `Dear ${candidateName ?? payload.candidateId}, your Admit Card v${payload.cardVersion} for Roll #${payload.rollNumber} at ${payload.centreName} (${payload.shiftId}, Seat #${seatNumber ?? 1}) is ready. Your signed PDF is attached.`,
+          channels: ['EMAIL', 'WHATSAPP', 'SMS'],
+          pdfObjectKey: pdfKey,
+          meta: {
+            candidateName: candidateName ?? payload.candidateId,
+            rollNumber: payload.rollNumber,
+            cardVersion: payload.cardVersion,
+            centreId: payload.centreId,
+            centreName: payload.centreName,
+            districtId: districtId ?? 'DIST-01',
+            shiftId: payload.shiftId,
+            seatNumber: seatNumber ?? 1,
+          },
         },
       });
     }

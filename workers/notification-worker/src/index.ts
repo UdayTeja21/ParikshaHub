@@ -3,9 +3,14 @@ import { randomUUID } from 'node:crypto';
 import {
   assertProductionConfig,
   createDbPool,
+  dispatchEmail,
   dispatchSms,
+  dispatchWhatsApp,
+  getEmailProviderMode,
   getSmsProviderMode,
+  getWhatsAppProviderMode,
   Logger,
+  ObjectStore,
   connectBroker,
   consumeQueue,
   claimEventIdempotent,
@@ -13,6 +18,8 @@ import {
   resolveSmsProviderBase,
   resolveWhatsAppProviderBase,
   QUEUES,
+  type EmailAttachment,
+  type NotificationChannel,
   type NotificationRequestedPayload,
 } from '@parikshahub/shared';
 
@@ -25,6 +32,7 @@ const SMS_RATE_LIMIT_PER_SEC = Number(process.env.SMS_RATE_LIMIT_PER_SEC ?? 100)
 
 const pool = createDbPool('pariksha_notifications');
 const redis = new Redis(process.env.REDIS_URL ?? 'redis://localhost:6379');
+const s3 = new ObjectStore();
 
 /**
  * Distributed token-bucket / fixed-window rate limiter across worker replicas (100/sec max).
@@ -44,11 +52,53 @@ async function acquireSmsSlot(): Promise<void> {
   }
 }
 
+function buildEmailHtml(payload: NotificationRequestedPayload, recipientName: string): string {
+  const meta = payload.meta ?? {};
+  const metaRows = Object.entries(meta)
+    .filter(([, v]) => v !== undefined && v !== null && String(v).length > 0)
+    .map(
+      ([k, v]) =>
+        `<tr><td style="padding:6px 12px;border:1px solid #e2e8f0;color:#475569;font-size:13px;"><strong>${k}</strong></td><td style="padding:6px 12px;border:1px solid #e2e8f0;color:#0f172a;font-size:13px;">${String(v)}</td></tr>`,
+    )
+    .join('');
+
+  return `
+    <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;">
+      <div style="background:#1e3a8a;color:#ffffff;padding:18px 22px;">
+        <div style="font-size:12px;letter-spacing:0.08em;text-transform:uppercase;opacity:0.85;">Saptagiri State Recruitment Board</div>
+        <h2 style="margin:6px 0 0;font-size:18px;">${payload.title}</h2>
+      </div>
+      <div style="padding:20px 22px;background:#ffffff;color:#0f172a;">
+        <p style="margin:0 0 12px;font-size:14px;">Dear <strong>${recipientName}</strong>,</p>
+        <p style="margin:0 0 16px;font-size:14px;line-height:1.55;">${payload.message}</p>
+        ${metaRows ? `<table style="width:100%;border-collapse:collapse;margin-bottom:16px;">${metaRows}</table>` : ''}
+        ${
+          payload.pdfObjectKey
+            ? `<div style="padding:10px 14px;border-radius:8px;background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;font-size:13px;"><strong>Attachment Included:</strong> Official E-Admit Card PDF (${payload.pdfObjectKey.split('/').pop()})</div>`
+            : ''
+        }
+      </div>
+      <div style="padding:12px 22px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b;">
+        ParikshaHub Examination Portal · Verify QR authenticity anytime at the Public QR Verifier.
+      </div>
+    </div>
+  `.trim();
+}
+
 async function processNotification(payload: NotificationRequestedPayload, eventId: string): Promise<void> {
   const client = await pool.connect();
   let shouldSendSms = false;
-  let recipientPhone = payload.phone;
+  let shouldSendWa = false;
+  let shouldSendEmail = false;
+  let recipientPhone = payload.phone ?? payload.whatsapp;
+  let recipientEmail = payload.email;
+  let recipientName = payload.candidateId;
+
+  const targetChannels: NotificationChannel[] =
+    payload.channels && payload.channels.length > 0 ? payload.channels : ['SMS'];
   const vendorMsgId = `SMS-${randomUUID().slice(0, 12)}`;
+  const waMsgId = `WA-${randomUUID().slice(0, 12)}`;
+  const emailMsgId = `MAIL-${randomUUID().slice(0, 12)}`;
 
   try {
     await client.query('BEGIN');
@@ -58,45 +108,116 @@ async function processNotification(payload: NotificationRequestedPayload, eventI
       return;
     }
 
-    if (!recipientPhone) {
-      const contact = await client.query<{ phone: string }>(
-        `SELECT phone FROM candidate_contacts WHERE candidate_id = $1`,
-        [payload.candidateId],
-      );
-      recipientPhone = contact.rows[0]?.phone;
+    const contact = await client.query<{ name: string; phone: string; email: string | null }>(
+      `SELECT name, phone, email FROM candidate_contacts WHERE candidate_id = $1`,
+      [payload.candidateId],
+    );
+    if (contact.rows[0]) {
+      recipientName = contact.rows[0].name || recipientName;
+      if (!recipientPhone && contact.rows[0].phone) recipientPhone = contact.rows[0].phone;
+      if (!recipientEmail && contact.rows[0].email) recipientEmail = contact.rows[0].email;
     }
 
     await client.query(
-      `INSERT INTO notification_jobs (id, candidate_id, phone, event_type, revision, title, message, sms_status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,'PENDING')
+      `INSERT INTO notification_jobs (id, candidate_id, phone, email, event_type, revision, title, message, sms_status, whatsapp_status, email_status, attachment_key)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'NONE','NONE',$10)
        ON CONFLICT (candidate_id, event_type, revision) DO NOTHING`,
       [
         randomUUID(),
         payload.candidateId,
         recipientPhone ?? null,
+        recipientEmail ?? null,
         payload.eventType,
         payload.revision,
         payload.title,
         payload.message,
+        targetChannels.includes('SMS') ? 'PENDING' : 'NONE',
+        payload.pdfObjectKey ?? null,
       ],
     );
 
-    const ledgerIns = await client.query(
-      `INSERT INTO notification_ledger (candidate_id, event_type, revision, channel, vendor_msg_id, phone, message, delivery_status)
-       VALUES ($1,$2,$3,'SMS',$4,$5,$6,'SENT')
-       ON CONFLICT (candidate_id, event_type, revision, channel) DO NOTHING
-       RETURNING vendor_msg_id`,
-      [payload.candidateId, payload.eventType, payload.revision, vendorMsgId, recipientPhone ?? null, payload.message],
-    );
-
-    if (ledgerIns.rowCount && ledgerIns.rowCount > 0) {
-      shouldSendSms = true;
-      await client.query(
-        `UPDATE notification_jobs
-         SET sms_status = 'SENT', vendor_sms_id = $1, phone = COALESCE($2, phone), sms_dispatched_at = NOW()
-         WHERE candidate_id = $3 AND event_type = $4 AND revision = $5`,
-        [vendorMsgId, recipientPhone ?? null, payload.candidateId, payload.eventType, payload.revision],
+    if (targetChannels.includes('SMS')) {
+      const ledgerIns = await client.query(
+        `INSERT INTO notification_ledger (candidate_id, event_type, revision, channel, vendor_msg_id, phone, email, attachment_key, message, delivery_status)
+         VALUES ($1,$2,$3,'SMS',$4,$5,$6,$7,$8,'SENT')
+         ON CONFLICT (candidate_id, event_type, revision, channel) DO NOTHING
+         RETURNING vendor_msg_id`,
+        [
+          payload.candidateId,
+          payload.eventType,
+          payload.revision,
+          vendorMsgId,
+          recipientPhone ?? null,
+          recipientEmail ?? null,
+          payload.pdfObjectKey ?? null,
+          payload.message,
+        ],
       );
+      if (ledgerIns.rowCount && ledgerIns.rowCount > 0) {
+        shouldSendSms = true;
+        await client.query(
+          `UPDATE notification_jobs
+           SET sms_status = 'SENT', vendor_sms_id = $1, phone = COALESCE($2, phone), sms_dispatched_at = NOW()
+           WHERE candidate_id = $3 AND event_type = $4 AND revision = $5`,
+          [vendorMsgId, recipientPhone ?? null, payload.candidateId, payload.eventType, payload.revision],
+        );
+      }
+    }
+
+    if (targetChannels.includes('WHATSAPP') && recipientPhone) {
+      const waIns = await client.query(
+        `INSERT INTO notification_ledger (candidate_id, event_type, revision, channel, vendor_msg_id, phone, email, attachment_key, message, delivery_status)
+         VALUES ($1,$2,$3,'WHATSAPP',$4,$5,$6,$7,$8,'SENT')
+         ON CONFLICT (candidate_id, event_type, revision, channel) DO NOTHING
+         RETURNING vendor_msg_id`,
+        [
+          payload.candidateId,
+          payload.eventType,
+          payload.revision,
+          waMsgId,
+          recipientPhone,
+          recipientEmail ?? null,
+          payload.pdfObjectKey ?? null,
+          payload.message,
+        ],
+      );
+      if (waIns.rowCount && waIns.rowCount > 0) {
+        shouldSendWa = true;
+        await client.query(
+          `UPDATE notification_jobs
+           SET whatsapp_status = 'SENT', vendor_wa_id = $1, phone = COALESCE($2, phone)
+           WHERE candidate_id = $3 AND event_type = $4 AND revision = $5`,
+          [waMsgId, recipientPhone, payload.candidateId, payload.eventType, payload.revision],
+        );
+      }
+    }
+
+    if (targetChannels.includes('EMAIL') && recipientEmail && recipientEmail.includes('@')) {
+      const emIns = await client.query(
+        `INSERT INTO notification_ledger (candidate_id, event_type, revision, channel, vendor_msg_id, phone, email, attachment_key, message, delivery_status)
+         VALUES ($1,$2,$3,'EMAIL',$4,$5,$6,$7,$8,'SENT')
+         ON CONFLICT (candidate_id, event_type, revision, channel) DO NOTHING
+         RETURNING vendor_msg_id`,
+        [
+          payload.candidateId,
+          payload.eventType,
+          payload.revision,
+          emailMsgId,
+          recipientPhone ?? null,
+          recipientEmail,
+          payload.pdfObjectKey ?? null,
+          payload.message,
+        ],
+      );
+      if (emIns.rowCount && emIns.rowCount > 0) {
+        shouldSendEmail = true;
+        await client.query(
+          `UPDATE notification_jobs
+           SET email_status = 'SENT', vendor_email_id = $1, email = COALESCE($2, email)
+           WHERE candidate_id = $3 AND event_type = $4 AND revision = $5`,
+          [emailMsgId, recipientEmail, payload.candidateId, payload.eventType, payload.revision],
+        );
+      }
     }
 
     await client.query('COMMIT');
@@ -105,6 +226,24 @@ async function processNotification(payload: NotificationRequestedPayload, eventI
     throw err;
   } finally {
     client.release();
+  }
+
+  let pdfAttachment: EmailAttachment | undefined;
+  if (payload.pdfObjectKey && (shouldSendEmail || shouldSendWa)) {
+    try {
+      const pdfBuf = await s3.getObject(payload.pdfObjectKey);
+      pdfAttachment = {
+        filename: `admit-card-${payload.candidateId}-v${payload.revision}.pdf`,
+        contentType: 'application/pdf',
+        contentBase64: pdfBuf.toString('base64'),
+      };
+    } catch (err) {
+      logger.warn('Could not fetch Admit Card PDF from S3 for email/WhatsApp attachment', {
+        candidateId: payload.candidateId,
+        pdfObjectKey: payload.pdfObjectKey,
+        error: (err as Error).message,
+      });
+    }
   }
 
   if (shouldSendSms) {
@@ -127,6 +266,79 @@ async function processNotification(payload: NotificationRequestedPayload, eventI
         res.providerMsgId,
         vendorMsgId,
       ]);
+    }
+  }
+
+  if (shouldSendWa && recipientPhone) {
+    try {
+      const waRes = await dispatchWhatsApp({
+        vendorMsgId: waMsgId,
+        candidateId: payload.candidateId,
+        phone: recipientPhone,
+        message: payload.message,
+        attachmentName: pdfAttachment?.filename,
+        receiptCallbackUrl:
+          process.env.WA_RECEIPT_URL ?? 'http://notification-service:3005/api/notifications/whatsapp-receipt',
+      });
+      if (waRes.providerMsgId !== waMsgId) {
+        await pool.query(`UPDATE notification_jobs SET vendor_wa_id = $1 WHERE vendor_wa_id = $2`, [
+          waRes.providerMsgId,
+          waMsgId,
+        ]);
+        await pool.query(`UPDATE notification_ledger SET vendor_msg_id = $1 WHERE vendor_msg_id = $2`, [
+          waRes.providerMsgId,
+          waMsgId,
+        ]);
+      }
+      if (getWhatsAppProviderMode() !== 'simulator') {
+        await pool.query(`UPDATE notification_jobs SET whatsapp_status = 'DELIVERED' WHERE vendor_wa_id = $1`, [
+          waRes.providerMsgId,
+        ]);
+        await pool.query(
+          `UPDATE notification_ledger SET delivery_status = 'DELIVERED' WHERE vendor_msg_id = $1 AND channel = 'WHATSAPP'`,
+          [waRes.providerMsgId],
+        );
+      }
+    } catch (err) {
+      logger.warn('WhatsApp dispatch failed (non-fatal)', {
+        candidateId: payload.candidateId,
+        error: (err as Error).message,
+      });
+    }
+  }
+
+  if (shouldSendEmail && recipientEmail) {
+    try {
+      const emRes = await dispatchEmail({
+        vendorMsgId: emailMsgId,
+        candidateId: payload.candidateId,
+        toEmail: recipientEmail,
+        subject: payload.title,
+        text: payload.message,
+        html: buildEmailHtml(payload, recipientName),
+        attachment: pdfAttachment,
+      });
+      if (emRes.accepted) {
+        await pool.query(
+          `UPDATE notification_jobs SET email_status = 'DELIVERED', vendor_email_id = $1 WHERE vendor_email_id = $2`,
+          [emRes.providerMsgId, emailMsgId],
+        );
+        await pool.query(
+          `UPDATE notification_ledger SET delivery_status = 'DELIVERED', vendor_msg_id = $1 WHERE vendor_msg_id = $2 AND channel = 'EMAIL'`,
+          [emRes.providerMsgId, emailMsgId],
+        );
+      }
+    } catch (err) {
+      logger.warn('Email dispatch failed', {
+        candidateId: payload.candidateId,
+        toEmail: recipientEmail,
+        error: (err as Error).message,
+      });
+      await pool.query(`UPDATE notification_jobs SET email_status = 'FAILED' WHERE vendor_email_id = $1`, [emailMsgId]);
+      await pool.query(
+        `UPDATE notification_ledger SET delivery_status = 'FAILED' WHERE vendor_msg_id = $1 AND channel = 'EMAIL'`,
+        [emailMsgId],
+      );
     }
   }
 }
@@ -276,7 +488,9 @@ async function main(): Promise<void> {
   );
 
   const recTimer = setInterval(() => void reconcileSilentDrops(), 350);
-  logger.info(`notification-worker started (smsMode=${getSmsProviderMode()})`);
+  logger.info(
+    `notification-worker started (sms=${getSmsProviderMode()}, wa=${getWhatsAppProviderMode()}, email=${getEmailProviderMode()})`,
+  );
 
   registerGracefulShutdown(logger, async () => {
     clearInterval(recTimer);

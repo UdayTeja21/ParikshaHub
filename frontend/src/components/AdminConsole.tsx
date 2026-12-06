@@ -82,9 +82,13 @@ export function AdminConsole({
   const [pubReason, setPubReason] = useState('Final Result Publication');
   const [pubAt, setPubAt] = useState('');
 
-  // Dynamic SMS Dispatch state
+  // Dynamic Multi-Channel Notification Dispatch state
   const [smsTargetCand, setSmsTargetCand] = useState('');
   const [smsPhoneOverride, setSmsPhoneOverride] = useState('');
+  const [smsEmailOverride, setSmsEmailOverride] = useState('');
+  const [sendChSms, setSendChSms] = useState(true);
+  const [sendChWa, setSendChWa] = useState(true);
+  const [sendChEmail, setSendChEmail] = useState(true);
   const [smsTitle, setSmsTitle] = useState('Exam Centre & Reporting Reminder');
   const [smsMessage, setSmsMessage] = useState('Please carry your QR-verified E-Admit Card and original Photo ID 30 mins before shift start.');
   const [smsBroadcastAll, setSmsBroadcastAll] = useState(false);
@@ -955,7 +959,7 @@ export function AdminConsole({
                   <tr>
                     <th>Candidate</th>
                     <th>Name</th>
-                    <th>Mobile</th>
+                    <th>Mobile &amp; Email</th>
                     <th>Fee</th>
                     <th>Photo</th>
                     <th>Action</th>
@@ -966,7 +970,10 @@ export function AdminConsole({
                     <tr key={a.candidate_id}>
                       <td><code>{a.candidate_id}</code></td>
                       <td>{a.name}</td>
-                      <td>{a.phone}</td>
+                      <td>
+                        <div>{a.phone}</div>
+                        <div className="text-xs text-slate-500">{a.email}</div>
+                      </td>
                       <td><StatusBadge value={a.fee_status} /></td>
                       <td>v{a.photo_version ?? 1}</td>
                       <td>
@@ -1050,33 +1057,34 @@ export function AdminConsole({
         </div>
       )}
 
-      {/* SMS & WhatsApp Dispatch Center */}
+      {/* Email, WhatsApp & SMS Dispatch Center */}
       {isAdmin && (adminSection === 'all' || adminSection === 'comms') && (
         <div className="card">
           <div className="card-title">
-            <span>SMS &amp; WhatsApp Notification Dispatch Center</span>
+            <span>Email, WhatsApp &amp; SMS Notification Dispatch Center</span>
             <span style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>
-              Provider: <strong>{String(smsLogs?.providerMode ?? notifStats?.providerMode ?? 'simulator').toUpperCase()}</strong> ·
-              Limit: <strong>{smsLogs?.rateLimitPerSec ?? 100}/s</strong> ·
-              Synced Contacts: <strong>{smsLogs?.contactsCount ?? 0}</strong>
+              SMS: <strong>{String(smsLogs?.providerMode ?? notifStats?.providerMode ?? 'simulator').toUpperCase()}</strong> ·
+              WA: <strong>{String(smsLogs?.whatsappProviderMode ?? notifStats?.whatsappProviderMode ?? 'simulator').toUpperCase()}</strong> ·
+              Email: <strong>{String(smsLogs?.emailProviderMode ?? notifStats?.emailProviderMode ?? 'simulator').toUpperCase()}</strong> ·
+              Contacts: <strong>{smsLogs?.contactsCount ?? 0}</strong>
             </span>
           </div>
           <p className="card-subtitle">
-            Dispatch real-time SMS alerts through the transactional outbox, RabbitMQ queue, and Redis rate limiter with automatic WhatsApp silent-drop fallback.
+            Automatically dispatches Fee Paid confirmations &amp; Admit Card PDFs to candidate Email, WhatsApp, and SMS via transactional outbox + RabbitMQ.
           </p>
 
           <div className="form-grid" style={{ marginBottom: 12 }}>
             <div className="field">
-              <label>Target Candidate ID (Optional if Phone given)</label>
+              <label>Target Candidate ID (Auto-fills Phone &amp; Email)</label>
               <input
                 value={smsTargetCand}
                 disabled={smsBroadcastAll}
                 onChange={(e) => setSmsTargetCand(e.target.value)}
-                placeholder="CAND-001 or leave blank for direct phone"
+                placeholder="CAND-001 or leave blank for direct phone/email"
               />
             </div>
             <div className="field">
-              <label>Mobile Number (Direct SMS or Override)</label>
+              <label>Mobile / WhatsApp Number (Override)</label>
               <input
                 value={smsPhoneOverride}
                 disabled={smsBroadcastAll}
@@ -1085,37 +1093,77 @@ export function AdminConsole({
               />
             </div>
             <div className="field">
-              <label>Alert Title</label>
+              <label>Email Address (Override)</label>
+              <input
+                type="email"
+                value={smsEmailOverride}
+                disabled={smsBroadcastAll}
+                onChange={(e) => setSmsEmailOverride(e.target.value)}
+                placeholder="e.g. candidate@example.com"
+              />
+            </div>
+            <div className="field">
+              <label>Alert Title / Email Subject</label>
               <input value={smsTitle} onChange={(e) => setSmsTitle(e.target.value)} />
             </div>
             <div className="field">
-              <label>Custom SMS Message Body</label>
+              <label>Message Body</label>
               <input value={smsMessage} onChange={(e) => setSmsMessage(e.target.value)} />
             </div>
           </div>
 
-          <div className="btn-row" style={{ marginBottom: 14, alignItems: 'center' }}>
+          <div className="btn-row" style={{ marginBottom: 14, alignItems: 'center', gap: 14 }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
+              <input type="checkbox" checked={sendChEmail} onChange={(e) => setSendChEmail(e.target.checked)} />
+              Email
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
+              <input type="checkbox" checked={sendChWa} onChange={(e) => setSendChWa(e.target.checked)} />
+              WhatsApp
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.84rem' }}>
+              <input type="checkbox" checked={sendChSms} onChange={(e) => setSendChSms(e.target.checked)} />
+              SMS
+            </label>
             <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.84rem', marginRight: 8 }}>
               <input
                 type="checkbox"
                 checked={smsBroadcastAll}
                 onChange={(e) => setSmsBroadcastAll(e.target.checked)}
               />
-              Broadcast to All Registered Candidates ({smsLogs?.contactsCount ?? 0})
+              Broadcast All ({smsLogs?.contactsCount ?? 0})
             </label>
             <button
               className="btn btn-primary"
               onClick={async () => {
                 try {
+                  const channels = [
+                    ...(sendChEmail ? (['EMAIL'] as const) : []),
+                    ...(sendChWa ? (['WHATSAPP'] as const) : []),
+                    ...(sendChSms ? (['SMS'] as const) : []),
+                  ];
+                  if (channels.length === 0) {
+                    showError('Select Channel', 'Select at least one channel (Email, WhatsApp, or SMS).');
+                    return;
+                  }
                   const cleanPhone = smsPhoneOverride.trim();
+                  const cleanEmail = smsEmailOverride.trim();
                   const cleanCand = smsTargetCand.trim();
-                  const res = await apiFetch<{ queued: number; candidateId?: string; phone?: string; providerMode?: string }>(
+                  const res = await apiFetch<{
+                    queued: number;
+                    candidateId?: string;
+                    phone?: string;
+                    email?: string;
+                    channels?: string[];
+                  }>(
                     '/api/notifications/send',
                     {
                       method: 'POST',
                       body: JSON.stringify({
-                        candidateId: smsBroadcastAll || (!cleanCand && cleanPhone) ? undefined : (cleanCand || undefined),
+                        candidateId: smsBroadcastAll || (!cleanCand && (cleanPhone || cleanEmail)) ? undefined : (cleanCand || undefined),
                         phone: !smsBroadcastAll && cleanPhone ? cleanPhone : undefined,
+                        email: !smsBroadcastAll && cleanEmail ? cleanEmail : undefined,
+                        channels,
                         broadcastAll: smsBroadcastAll,
                         title: smsTitle,
                         message: smsMessage,
@@ -1124,21 +1172,21 @@ export function AdminConsole({
                     auth?.token,
                   );
                   showSuccess(
-                    'Custom SMS Dispatched',
+                    'Notification Dispatched',
                     smsBroadcastAll
-                      ? `Broadcast queued for ${res.queued} candidates via RabbitMQ worker pool.`
-                      : `Queued SMS to ${res.phone ?? res.candidateId} (Provider: ${(res.providerMode ?? 'simulator').toUpperCase()}).`,
+                      ? `Broadcast queued for ${res.queued} candidates via ${(res.channels ?? channels).join(', ')}.`
+                      : `Queued via ${(res.channels ?? channels).join(' + ')} to ${[res.email, res.phone].filter(Boolean).join(' / ') || res.candidateId}.`,
                   );
                   setTimeout(() => void onRefresh(), 900);
                 } catch (e) {
-                  showError('SMS Dispatch Failed', e);
+                  showError('Dispatch Failed', e);
                 }
               }}
             >
-              Send Custom SMS
+              Send Multi-Channel Alert
             </button>
             <button className="btn" onClick={() => void onRefresh()}>
-              Refresh SMS Logs
+              Refresh Logs
             </button>
           </div>
 
@@ -1148,10 +1196,11 @@ export function AdminConsole({
                 <thead>
                   <tr>
                     <th>Candidate</th>
-                    <th>Phone</th>
+                    <th>Phone &amp; Email</th>
                     <th>Type</th>
-                    <th>SMS Status</th>
-                    <th>WA Fallback</th>
+                    <th>SMS</th>
+                    <th>WhatsApp</th>
+                    <th>Email</th>
                     <th>Message</th>
                   </tr>
                 </thead>
@@ -1159,11 +1208,15 @@ export function AdminConsole({
                   {smsLogs.jobs.slice(0, 25).map((j: Record<string, any>) => (
                     <tr key={j.id}>
                       <td><strong>{j.candidate_id}</strong></td>
-                      <td>{j.phone ?? '-'}</td>
+                      <td>
+                        <div>{j.phone ?? '-'}</div>
+                        <div className="text-xs text-slate-500">{j.email ?? '-'}</div>
+                      </td>
                       <td>{j.event_type}</td>
                       <td><StatusBadge value={j.sms_status} /></td>
-                      <td>{j.whatsapp_status !== 'NONE' ? <StatusBadge value={j.whatsapp_status} /> : '-'}</td>
-                      <td style={{ maxWidth: 320, fontSize: '0.8rem' }}>{j.message}</td>
+                      <td>{j.whatsapp_status && j.whatsapp_status !== 'NONE' ? <StatusBadge value={j.whatsapp_status} /> : '-'}</td>
+                      <td>{j.email_status && j.email_status !== 'NONE' ? <StatusBadge value={j.email_status} /> : '-'}</td>
+                      <td style={{ maxWidth: 300, fontSize: '0.8rem' }}>{j.message}</td>
                     </tr>
                   ))}
                 </tbody>

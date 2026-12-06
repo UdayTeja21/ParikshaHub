@@ -60,6 +60,14 @@ export function getCorsOptions(): CorsOptions {
         callback(null, true);
         return;
       }
+      // Allow ephemeral Cloudflare / ngrok tunnel origins in non-production unless strictly disabled
+      if (
+        !isProduction() &&
+        /^https:\/\/[a-z0-9-]+\.(trycloudflare\.com|ngrok-free\.app|ngrok-free\.dev|ngrok\.io)$/i.test(origin)
+      ) {
+        callback(null, true);
+        return;
+      }
       callback(new Error(`Origin ${origin} blocked by CORS policy`));
     },
     credentials: true,

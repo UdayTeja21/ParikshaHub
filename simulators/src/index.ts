@@ -86,7 +86,29 @@ let smsWindowCount = 0;
 
 const waMessages = new Map<
   string,
-  { vendorMsgId: string; candidateId: string; phone?: string; message: string; status: 'SENT' | 'DELIVERED'; sentAt: number }
+  {
+    vendorMsgId: string;
+    candidateId: string;
+    phone?: string;
+    message: string;
+    attachmentName?: string;
+    status: 'SENT' | 'DELIVERED';
+    sentAt: number;
+  }
+>();
+const emailMessages = new Map<
+  string,
+  {
+    vendorMsgId: string;
+    candidateId: string;
+    toEmail: string;
+    subject: string;
+    text: string;
+    attachmentName?: string;
+    attachmentBytes: number;
+    status: 'DELIVERED';
+    sentAt: number;
+  }
 >();
 const deptWebhooks = new Map<string, Array<{ deliveryId: string; verified: boolean; payload: unknown; receivedAt: string }>>();
 
@@ -111,6 +133,7 @@ app.post('/sim/reset', (_req, res) => {
   refunds.clear();
   smsMessages.clear();
   waMessages.clear();
+  emailMessages.clear();
   deptWebhooks.clear();
   smsSeq = 0;
   faults = {
@@ -269,14 +292,23 @@ app.get('/sim/sms/stats', (_req, res) => {
 
 // --- 3. WhatsApp Vendor Simulator ---
 app.post('/sim/whatsapp/send', (req, res) => {
-  const { vendorMsgId, candidateId, phone, message, receiptCallbackUrl } = req.body as {
+  const { vendorMsgId, candidateId, phone, message, attachmentName, receiptCallbackUrl } = req.body as {
     vendorMsgId: string;
     candidateId: string;
     phone?: string;
     message: string;
+    attachmentName?: string;
     receiptCallbackUrl?: string;
   };
-  waMessages.set(vendorMsgId, { vendorMsgId, candidateId, phone, message, status: 'SENT', sentAt: Date.now() });
+  waMessages.set(vendorMsgId, {
+    vendorMsgId,
+    candidateId,
+    phone,
+    message,
+    attachmentName,
+    status: 'SENT',
+    sentAt: Date.now(),
+  });
 
   if (receiptCallbackUrl) {
     setTimeout(() => {
@@ -297,6 +329,41 @@ app.get('/sim/whatsapp/stats', (_req, res) => {
   res.json({
     totalSent: all.length,
     delivered: all.filter((m) => m.status === 'DELIVERED').length,
+    messages: all.slice(-50).reverse(),
+  });
+});
+
+// --- 3b. Email Gateway Simulator ---
+app.post('/sim/email/send', (req, res) => {
+  const { vendorMsgId, candidateId, toEmail, subject, text, attachmentName, attachmentBytes } = req.body as {
+    vendorMsgId: string;
+    candidateId: string;
+    toEmail: string;
+    subject: string;
+    text: string;
+    attachmentName?: string;
+    attachmentBytes?: number;
+  };
+  emailMessages.set(vendorMsgId, {
+    vendorMsgId,
+    candidateId,
+    toEmail,
+    subject,
+    text,
+    attachmentName,
+    attachmentBytes: Number(attachmentBytes ?? 0),
+    status: 'DELIVERED',
+    sentAt: Date.now(),
+  });
+  res.status(202).json({ accepted: true, vendorMsgId });
+});
+
+app.get('/sim/email/stats', (_req, res) => {
+  const all = [...emailMessages.values()];
+  res.json({
+    totalSent: all.length,
+    delivered: all.length,
+    messages: all.slice(-50).reverse(),
   });
 });
 

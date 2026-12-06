@@ -49,6 +49,7 @@ export function SimulatorLab({
   const refunds: Array<Record<string, any>> = simStats?.payment?.refunds ?? [];
   const smsStats = simStats?.sms ?? {};
   const waStats = simStats?.whatsapp ?? {};
+  const emailStats = simStats?.email ?? {};
 
   return (
     <section className="stack">
@@ -67,9 +68,9 @@ export function SimulatorLab({
           <div style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>Total accepted: {smsStats.totalAccepted ?? 0}</div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">WhatsApp Fallback</div>
-          <div className="kpi-value">{waStats.delivered ?? 0} / {waStats.totalSent ?? 0} Delivered</div>
-          <div style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>Receipt delay: {faults?.whatsapp?.lateReceiptDelayMs ?? 600}ms</div>
+          <div className="kpi-label">WhatsApp &amp; Email Gateways</div>
+          <div className="kpi-value">{waStats.delivered ?? 0} WA · {emailStats.delivered ?? 0} Email</div>
+          <div style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>WA delay: {faults?.whatsapp?.lateReceiptDelayMs ?? 600}ms</div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">Down Departments</div>
@@ -248,6 +249,74 @@ export function SimulatorLab({
           </div>
         )}
       </div>
+
+      {/* Live Email & WhatsApp Gateway Logs */}
+      {(Array.isArray(emailStats.messages) && emailStats.messages.length > 0) || (Array.isArray(waStats.messages) && waStats.messages.length > 0) ? (
+        <div className="grid-2">
+          <div className="card">
+            <h3 className="card-title">Live Email Outbox ({emailStats.messages?.length ?? 0} latest)</h3>
+            <div className="table-wrap" style={{ maxHeight: 260, overflowY: 'auto' }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Candidate</th>
+                    <th>To Email</th>
+                    <th>Subject</th>
+                    <th>Attachment</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(emailStats.messages ?? []).slice(0, 15).map((m: Record<string, any>) => (
+                    <tr key={m.vendorMsgId}>
+                      <td><strong>{m.candidateId}</strong></td>
+                      <td className="text-xs">{m.toEmail}</td>
+                      <td style={{ fontSize: '0.8rem' }}>{m.subject}</td>
+                      <td className="text-xs">
+                        {m.attachmentName ? `${m.attachmentName} (${Math.round(Number(m.attachmentBytes ?? 0) / 1024)} KB)` : '-'}
+                      </td>
+                    </tr>
+                  ))}
+                  {(!emailStats.messages || emailStats.messages.length === 0) && (
+                    <tr><td colSpan={4} style={{ color: 'var(--muted)' }}>No emails dispatched yet.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="card">
+            <h3 className="card-title">Live WhatsApp Log ({waStats.messages?.length ?? 0} latest)</h3>
+            <div className="table-wrap" style={{ maxHeight: 260, overflowY: 'auto' }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Candidate</th>
+                    <th>Mobile</th>
+                    <th>Status</th>
+                    <th>Message / PDF</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(waStats.messages ?? []).slice(0, 15).map((m: Record<string, any>) => (
+                    <tr key={m.vendorMsgId}>
+                      <td><strong>{m.candidateId}</strong></td>
+                      <td className="text-xs">{m.phone ?? '-'}</td>
+                      <td><StatusBadge value={m.status} /></td>
+                      <td style={{ fontSize: '0.8rem' }}>
+                        {m.message}
+                        {m.attachmentName ? <div className="text-xs font-semibold text-emerald-700 mt-0.5">PDF: {m.attachmentName}</div> : null}
+                      </td>
+                    </tr>
+                  ))}
+                  {(!waStats.messages || waStats.messages.length === 0) && (
+                    <tr><td colSpan={4} style={{ color: 'var(--muted)' }}>No WhatsApp messages dispatched yet.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* Live SMS Vendor Messages Table */}
       {Array.isArray(smsStats.messages) && smsStats.messages.length > 0 && (

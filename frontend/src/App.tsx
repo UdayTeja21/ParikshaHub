@@ -223,15 +223,16 @@ export function App() {
 
   async function loadFaults() {
     try {
-      const [f, payS, smsS, waS, deptS] = await Promise.all([
+      const [f, payS, smsS, waS, emS, deptS] = await Promise.all([
         fetch('/sim/faults').then((r) => r.json()),
         fetch('/sim/payment/stats').then((r) => r.json()),
         fetch('/sim/sms/stats').then((r) => r.json()),
         fetch('/sim/whatsapp/stats').then((r) => r.json()),
+        fetch('/sim/email/stats').then((r) => r.json()),
         fetch('/sim/departments/DEPT-01/received').then((r) => r.json()),
       ]);
       setFaults(f as Record<string, any>);
-      setSimStats({ payment: payS, sms: smsS, whatsapp: waS, dept01: deptS });
+      setSimStats({ payment: payS, sms: smsS, whatsapp: waS, email: emS, dept01: deptS });
     } catch (err) {
       showError('Simulator Unavailable', err);
     }

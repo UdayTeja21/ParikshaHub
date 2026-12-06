@@ -305,7 +305,34 @@ export function CandidatePortal({
       a.download = `admit-card-${candId}-v${activeCard.card_version ?? 1}.pdf`;
       a.click();
       URL.revokeObjectURL(url);
-      showSuccess('Admit Card Downloaded', `PDF admit card v${activeCard.card_version ?? 1} for ${candId} saved.`);
+
+      // Immediately dispatch Admit Card PDF + real-time alert to Email, WhatsApp & SMS
+      const dispatchRes = await apiFetch<{ channels?: string[]; email?: string; phone?: string }>(
+        `/api/notifications/${encodeURIComponent(candId)}/send-admit-card`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            cardVersion: activeCard.card_version ?? 1,
+            rollNumber: activeCard.roll_number,
+            centreName: activeCard.centre_name,
+            shiftId: activeCard.shift_id,
+            phone: candApp?.phone,
+            email: candApp?.email,
+          }),
+        },
+        auth.token,
+      ).catch(() => null);
+
+      setTimeout(() => void onRefresh(candId, auth.token), 850);
+      showSuccess(
+        'Admit Card Downloaded & Dispatched',
+        `PDF admit card v${activeCard.card_version ?? 1} for ${candId} downloaded${dispatchRes?.channels ? ` and sent via ${dispatchRes.channels.join(' + ')}` : ''}.`,
+        dispatchRes
+          ? [dispatchRes.email ? `Email (PDF Attached): ${dispatchRes.email}` : null, dispatchRes.phone ? `WhatsApp & SMS: ${dispatchRes.phone}` : null]
+              .filter(Boolean)
+              .join(' · ')
+          : undefined,
+      );
     } catch (err) {
       showError('Admit Card Issuance Failed', err);
     } finally {
@@ -466,7 +493,7 @@ export function CandidatePortal({
                 await onRefresh();
                 showSuccess(
                   'Successfully Paid ₹500',
-                  `Exam fee payment confirmed for ${candId}. Seat allocation & E-Admit Card generation queued.`,
+                  `Exam fee payment confirmed for ${candId}. Confirmation & Admit Card notifications dispatched to Email, WhatsApp & SMS.`,
                   init.order?.id ? `Order ID: ${init.order.id}${init.gatewayTimedOut ? ' (Reconciled after gateway timeout)' : ''}` : undefined,
                 );
               } catch (e) {
@@ -608,11 +635,15 @@ export function CandidatePortal({
           </div>
         )}
 
-        {/* SMS & WhatsApp Notifications Ledger */}
+        {/* Email, WhatsApp & SMS Notifications Ledger */}
         <div style={{ marginTop: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
             <strong style={{ fontSize: '0.84rem' }}>
-              SMS &amp; WhatsApp Alert Inbox {candApp?.phone ? `(Phone: ${candApp.phone})` : ''}:
+              Email, WhatsApp &amp; SMS Inbox
+              {candApp?.phone || candApp?.email
+                ? ` (${[candApp?.phone ? `Mobile: ${candApp.phone}` : null, candApp?.email ? `Email: ${candApp.email}` : null].filter(Boolean).join(' · ')})`
+                : ''}
+              :
             </strong>
             {appSubmitted && (
               <button
@@ -620,24 +651,25 @@ export function CandidatePortal({
                 style={{ minHeight: 28, padding: '2px 10px', fontSize: '0.78rem' }}
                 onClick={async () => {
                   try {
-                    await apiFetch(
-                      `/api/notifications/${candId}/test-sms`,
+                    const res = await apiFetch<{ channels?: string[]; phone?: string; email?: string }>(
+                      `/api/notifications/${encodeURIComponent(candId)}/test-sms`,
                       {
                         method: 'POST',
                         body: JSON.stringify({
                           phone: candApp?.phone,
+                          email: candApp?.email,
                           message: `ParikshaHub Reminder for ${candId}: Fee=${candApp?.fee_status}, Card=${latestCard?.status ?? 'PENDING'}.`,
                         }),
                       },
                       auth?.token,
                     );
                     showSuccess(
-                      'SMS Dispatched',
-                      `Queued live SMS notification to ${candApp?.phone ?? candId}. Checking delivery receipt...`,
+                      'Alert Dispatched (Email, WhatsApp & SMS)',
+                      `Queued live ${(res.channels ?? ['SMS']).join(' + ')} alert to ${[res.email, res.phone].filter(Boolean).join(' & ') || candId}.`,
                     );
                     setTimeout(() => void onRefresh(candId, auth?.token), 900);
                   } catch (e) {
-                    showError('SMS Dispatch Failed', e);
+                    showError('Alert Dispatch Failed', e);
                   }
                 }}
               >
@@ -650,9 +682,16 @@ export function CandidatePortal({
               {notifs.map((n, idx) => (
                 <div key={idx} className="list-item" style={{ padding: '8px 12px' }}>
                   <span style={{ fontSize: '0.84rem' }}>
-                    <strong>{n.event_type}</strong> {n.phone ? `[${n.phone}]` : ''}: {n.message}
+                    <strong>{n.event_type}</strong>{' '}
+                    {n.channel === 'EMAIL' && n.email
+                      ? `[${n.email}]`
+                      : n.phone
+                        ? `[${n.phone}]`
+                        : ''}
+                    : {n.message}
                   </span>
                   <div className="btn-row">
+                    {n.attachment_key && <StatusBadge value="PDF ATTACHED" />}
                     <StatusBadge value={n.channel} />
                     <StatusBadge value={n.delivery_status} />
                   </div>
@@ -661,7 +700,7 @@ export function CandidatePortal({
             </div>
           ) : (
             <div style={{ fontSize: '0.8rem', color: 'var(--muted)', marginTop: 6 }}>
-              No SMS/WhatsApp alerts sent yet. Click &ldquo;Send Test SMS Alert&rdquo; or generate an Admit Card.
+              No Email/WhatsApp/SMS alerts sent yet. Settle fees, generate an Admit Card, or click &ldquo;Send Test SMS Alert&rdquo;.
             </div>
           )}
         </div>

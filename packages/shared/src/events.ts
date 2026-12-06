@@ -187,14 +187,26 @@ export interface ResultPublishedPayload {
   publishedAt: string;
 }
 
+export type NotificationChannel = 'SMS' | 'WHATSAPP' | 'EMAIL';
+
 export interface NotificationRequestedPayload {
   candidateId: string;
-  eventType: 'ADMIT_CARD_READY' | 'ADMIT_CARD_REISSUED' | 'RESULT_PUBLISHED' | 'RESULT_REVISED' | 'CUSTOM_SMS';
+  eventType:
+    | 'FEE_PAID'
+    | 'ADMIT_CARD_READY'
+    | 'ADMIT_CARD_REISSUED'
+    | 'RESULT_PUBLISHED'
+    | 'RESULT_REVISED'
+    | 'CUSTOM_SMS';
   revision: number;
   title: string;
   message: string;
   phone?: string;
   whatsapp?: string;
+  email?: string;
+  channels?: NotificationChannel[];
+  pdfObjectKey?: string;
+  meta?: Record<string, unknown>;
 }
 
 export const EXCHANGE_EVENTS = 'pariksha.events';

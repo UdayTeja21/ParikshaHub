@@ -165,6 +165,21 @@ services:
       PORT: 3005
       POSTGRES_DB: pariksha_notifications
       SMS_PROVIDER_MODE: ${SMS_PROVIDER_MODE:-simulator}
+      WHATSAPP_PROVIDER_MODE: ${WHATSAPP_PROVIDER_MODE:-simulator}
+      EMAIL_PROVIDER_MODE: ${EMAIL_PROVIDER_MODE:-simulator}
+      EMAIL_FROM: ${EMAIL_FROM:-noreply@parikshahub.gov.in}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_FROM_NUMBER: ${TWILIO_FROM_NUMBER:-}
+      TWILIO_WHATSAPP_FROM: ${TWILIO_WHATSAPP_FROM:-}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
       SMS_RATE_LIMIT_PER_SEC: ${SMS_RATE_LIMIT_PER_SEC:-100}
     ports:
       - "3005:3005"
@@ -233,6 +248,21 @@ services:
       <<: *node-env
       POSTGRES_DB: pariksha_notifications
       SMS_PROVIDER_MODE: ${SMS_PROVIDER_MODE:-simulator}
+      WHATSAPP_PROVIDER_MODE: ${WHATSAPP_PROVIDER_MODE:-simulator}
+      EMAIL_PROVIDER_MODE: ${EMAIL_PROVIDER_MODE:-simulator}
+      EMAIL_FROM: ${EMAIL_FROM:-noreply@parikshahub.gov.in}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_FROM_NUMBER: ${TWILIO_FROM_NUMBER:-}
+      TWILIO_WHATSAPP_FROM: ${TWILIO_WHATSAPP_FROM:-}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
       SMS_RATE_LIMIT_PER_SEC: ${SMS_RATE_LIMIT_PER_SEC:-100}
       WA_RECEIPT_URL: http://notification-service:3005/api/notifications/whatsapp-receipt
     depends_on:
@@ -269,6 +299,14 @@ services:
     depends_on:
       - gateway
     restart: "no"
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    command: ["tunnel", "--no-autoupdate", "--url", "http://gateway:80"]
+    depends_on:
+      - gateway
+    profiles: ["tunnel"]
+    restart: unless-stopped
 
 volumes:
   pg_data:
